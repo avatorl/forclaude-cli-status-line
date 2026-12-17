@@ -1,11 +1,11 @@
 # Claude Code Status Line
 
-Version **1.1.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows. It renders Claude Code's status JSON as up to five ANSI-colored lines with plan and model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
+Version **1.2.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows. It renders Claude Code's status JSON as up to five ANSI-colored lines with plan and model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
 
 ## Display
 
 ```text
-Pro Opus 5.5 high ▒▒▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M) | session i 346 o 119.8K cache w 443.3K cache r 20.1M | API 4m session 7h 20m | cost $2.03
+Pro Opus 5.5 high ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M) | session i 346 o 119.8K cache w 443.3K cache r 20.1M | API 4m session 7h 20m | cost $2.03
 D:\work\my-project | Refactor status output | +12 -3
 owner/repo | ● synced | main
 5h 24% ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h1m 15:10 | 7d 82% ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 1d17h ahead ↻ 3d0h 2026-12-20 11:09
@@ -55,10 +55,19 @@ Other settings at the top of `statusline.ps1`:
 | `$DebugLog` | `$false` | `$true` appends the raw stdin JSON to `statusline.stdin.log` next to the script |
 | `$GitFetchRefreshSeconds` | `300` | Starts a hidden `git fetch` in the background at most this often, so ahead/behind stays current. `0` disables it. |
 | `$GitFetchLockTimeoutSeconds` | `600` | Age after which a stuck fetch lock is ignored |
-| `$SegmentFallbackMaxLength` | `50` | Max length for session, repo, path and branch text when the terminal width cannot be read |
+| `$SegmentFallbackMaxLength` | `50` | Max length for session, repo, path and branch text when the terminal width is unknown |
+| `$SegmentMinLength` | `12` | Shortest those names are cut to while fitting a line to the terminal |
 | `$AutoCompactBufferTokens` | `33000` | Tokens before the end of the auto-compact window where compaction triggers (the "Autocompact buffer" in `/context`); marked dark red on the context bar. `0` hides the marker. |
 
-Session names, repo names, paths and git branch names are shortened to 40% of the terminal width (minimum 20) with an ellipsis.
+### Fitting the terminal width
+
+Claude Code passes the terminal width to the script in the `COLUMNS` environment variable and cuts lines that are too wide with `…`. Each line is fitted to `COLUMNS - 4`, minus twice the `statusLine.padding` setting (read from your settings), as the [status line docs](https://code.claude.com/docs/en/statusline) recommend:
+
+1. Paths, session names, repo names and git branch names start at 40% of that width.
+2. If a line is still too long, the longest of those names on it is shortened further, down to `$SegmentMinLength` characters, ending with `…`.
+3. If it still does not fit (fixed-width content such as the bars), the line is cut with `…`.
+
+When no width is available (for example when you run the script by hand with piped input), names are capped at `$SegmentFallbackMaxLength` and lines are not cut.
 
 ## Segments
 
@@ -70,7 +79,7 @@ Session names, repo names, paths and git branch names are shortened to 40% of th
 | `tokens` | Session token totals: `session i … o … cache w … cache r …`; see [Session tokens](#session-tokens) |
 | `last_call_tokens` | Not in the default layout. The latest call's input, output, cache-write and cache-read tokens (zero values hidden). While a response streams, output can briefly show a partial count. |
 | `duration` | API wait time, always shown (`-` without data, `<1m`, `1m`, `11m`, `1h34m`), and wall-clock session time from 30 seconds (`7h 20m`) |
-| `cost` | Estimated session cost in USD, as reported by Claude Code |
+| `cost` | Estimated session cost in USD, as reported by Claude Code (dark grey `cost` label, yellow amount) |
 | `path` | Current workspace directory |
 | `added_dirs` | Count of directories added with `/add-dir` (`+2 dirs`), hidden when none |
 | `session_name` | Custom or generated session title, when available |
@@ -84,12 +93,12 @@ Session names, repo names, paths and git branch names are shortened to 40% of th
 ### Context bar
 
 ```text
-▒▒▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M)
+▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M)
 ```
 
 - **Percentage and window.** The bar and percentage use Claude Code's `used_percentage`, which is measured against the *auto-compact window*, not the model's full window. So the window size follows the percentage in light grey (`of 400K`), and the model's full window follows in dark grey (`(1M)`). When the two are the same, only one size is shown (`50% of 200K`).
 - **Bar.** Twenty cells, colored green, then yellow from 75% and red from 90%.
-- **Overhead (hatched `▒`).** The first filled cells are the fixed overhead: system prompt, tools, MCP tools and instructions, and skills. The status line payload has no breakdown, so the overhead is estimated as the prompt size of the session's first API call in the transcript, which carries little besides that overhead.
+- **Overhead (light grey).** The first filled cells are always light grey (the same color as labels and past slots in the pace calendar), whatever the usage color: they are the fixed overhead, system prompt, tools, MCP tools and instructions, and skills. The status line payload has no breakdown, so the overhead is estimated as the prompt size of the session's first API call in the transcript, which carries little besides that overhead.
 - **Auto-compact buffer (dark red).** Compaction triggers `$AutoCompactBufferTokens` (default 33K, the "Autocompact buffer" in `/context`) before the end of the window. Empty cells in that zone are dark red, so compaction happens where the red cells start.
 - **Where the window comes from**, in Claude Code's own order: the `CLAUDE_CODE_AUTO_COMPACT_WINDOW` environment variable; else `modelSettings.<model id>.autoCompactWindow` (saved by `/autocompact`) or `autoCompactWindow` in managed, project-local, project or user settings; else it is inferred from `total_input_tokens / used_percentage` (from 5% up, rounded to 50K). Models with a native 1M window default to a 400K window. A one-launch `claude --autocompact` is not visible to the script.
 
@@ -112,6 +121,14 @@ Session names, repo names, paths and git branch names are shortened to 40% of th
 - **Reset**: countdown (`↻ 4h1m`) and local reset time (5h: `15:10`, 7d: `2026-12-20 11:09`).
 - A spend limit, when present, is shown as a 10-cell usage bar with its reset countdown.
 
+### Colors
+
+Text uses one light grey and one dark grey, so labels look the same everywhere:
+
+- **Light grey** (`38;5;250`): `Pro`, `of 400K`, `session` before the token totals, `5h`, `7d`, `spend`, `on pace`, the workspace path. Context overhead cells and past pace slots use the same light grey.
+- **Dark grey** (`90`): effort and mode (`medium`, `fast`), `(1M)`, token labels (`i`, `o`, `cache w`, `cache r`), `API` and `session` in the time segment, `cost`, the session name, `○`, `+2 dirs`, reset countdowns and times, and the `|` separators.
+- **Values** keep their own colors: model and API time cyan, percentages green/yellow/red, token counts by size, cost yellow, lines added green and removed red. Plain values (small token counts, session time, repo, Git state and branch) use the terminal's default color.
+
 ## Data and behavior
 
 Claude Code sends a JSON status payload to standard input. This version reads `model`, `workspace`, `cwd`, `session_name`, `transcript_path`, `context_window`, `cost`, `rate_limits`, `effort`, `fast_mode`, `output_style`, `version`, `agent`, and `vim`. Optional or null fields are omitted from the output. Numbers are parsed culture-invariantly; terminal control characters in displayed text are removed.
@@ -120,7 +137,8 @@ Files the script reads besides the payload:
 
 - Session and subagent transcripts, for token totals and the overhead estimate.
 - `~/.claude/.credentials.json`, only its `subscriptionType` field, for the plan name.
-- Claude Code settings files (managed, project-local, project, user), only `autoCompactWindow` and `modelSettings.<model id>.autoCompactWindow`.
+- Claude Code settings files (managed, project-local, project, user), only `autoCompactWindow`, `modelSettings.<model id>.autoCompactWindow` and `statusLine.padding`.
+- The `COLUMNS` environment variable, for the terminal width.
 
 Files it writes, all under `%LOCALAPPDATA%\claude-status-line`: token totals per transcript (`session-tokens`) and git fetch markers (`git-fetch`). With `$DebugLog = $true` it also writes `statusline.stdin.log` next to the script.
 

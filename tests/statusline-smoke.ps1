@@ -6,15 +6,18 @@ $scriptPath = Join-Path $PSScriptRoot '..\statusline.ps1'
 # no user settings, no saved token state, no auto-compact override.
 $sandbox = Join-Path ([System.IO.Path]::GetTempPath()) "statusline-smoke-$([guid]::NewGuid())"
 New-Item -ItemType Directory -Path $sandbox | Out-Null
-$savedEnv = @{ USERPROFILE = $env:USERPROFILE; LOCALAPPDATA = $env:LOCALAPPDATA; CLAUDE_CODE_AUTO_COMPACT_WINDOW = $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW }
+$savedEnv = @{ USERPROFILE = $env:USERPROFILE; LOCALAPPDATA = $env:LOCALAPPDATA; CLAUDE_CODE_AUTO_COMPACT_WINDOW = $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW; COLUMNS = $env:COLUMNS }
 $env:USERPROFILE = $sandbox
 $env:LOCALAPPDATA = $sandbox
 $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW = $null
+$env:COLUMNS = '500'   # wide fixed width, so results do not depend on the console running the test
 
-# Runs the status line on a payload and returns its output without ANSI codes.
-function Invoke-StatusLine([string]$Json) {
+# Runs the status line on a payload and returns its output without ANSI codes
+# (with them when -Raw is given).
+function Invoke-StatusLine([string]$Json, [switch]$Raw) {
     $output = $Json | & pwsh -NoLogo -NoProfile -File $scriptPath
     if ($LASTEXITCODE -ne 0) { throw "Status line exited with code $LASTEXITCODE" }
+    if ($Raw) { return ($output -join "`n") }
     return [regex]::Replace(($output -join "`n"), "$([char]27)\[[0-9;]*m", '')
 }
 
@@ -88,9 +91,14 @@ try {
     $lines = $plain -split "`n"
 
     # Line 1: model, mode and context bar joined by spaces; the bar starts with the
-    # 2 hatched overhead cells (21003 / 200K x 20 cells); cost is last.
-    $hatch = [string][char]0x2592
-    if ($lines[0] -notmatch "^Opus high fast $hatch$hatch[^$hatch]") { throw "Model, mode and hatched context bar expected first: $($lines[0])" }
+    # 2 grey overhead cells (21003 / 200K x 20 cells, same grey as past pace slots),
+    # then the green usage cells; cost is last.
+    $cell = [string][char]0x2589
+    $esc = [char]27
+    if ($lines[0] -notmatch "^Opus high fast $cell") { throw "Model, mode and context bar expected first: $($lines[0])" }
+    $rawLine1 = (Invoke-StatusLine $payload -Raw) -split "`n" | Select-Object -First 1
+    $expectedBarStart = "$esc[38;5;250m$cell$cell$esc[0m$esc[32m$cell"   # 2 light grey, then green
+    if (-not $rawLine1.Contains($expectedBarStart)) { throw "Context bar should start with 2 grey overhead cells, then green: $rawLine1" }
     if ($lines[0] -notmatch 'cost \$0\.01$') { throw "Cost should end line 1: $($lines[0])" }
     Assert-Contains $plain @(
         '43% of 200K',
@@ -123,6 +131,20 @@ try {
     # Minimal payload: no cost data shows "API -".
     $minimal = Invoke-StatusLine '{"model":{"id":"claude-sonnet-4-5"},"context_window":{"context_window_size":200000,"used_percentage":0}}'
     Assert-Contains $minimal @('claude-sonnet-4-5', '0% of 200K', 'API -')
+
+    # Width fitting: with COLUMNS=80 every line must fit in 80 - 4 columns; long names
+    # are shortened (with an ellipsis) rather than pushing the line past the edge.
+    $longPayload = $payload | ConvertFrom-Json -AsHashtable
+    $longPayload.workspace.current_dir = 'D:\Projects\Customers\VeryLongCustomerName\Analytics\PowerBI\semantic-models\finance-reporting-2026'
+    $longPayload.session_name = 'Investigate why the quarterly revenue measure returns blanks for some regions after refresh'
+    $longPayload.workspace.repo = @{ owner = 'some-very-long-organization-name'; name = 'an-extremely-long-repository-name-for-testing' }
+    $env:COLUMNS = '80'
+    $fitted = Invoke-StatusLine ($longPayload | ConvertTo-Json -Depth 8 -Compress)
+    $env:COLUMNS = '500'
+    foreach ($fittedLine in ($fitted -split "`n")) {
+        if ($fittedLine.Length -gt 76) { throw "Line is wider than COLUMNS - 4 ($($fittedLine.Length)): $fittedLine" }
+    }
+    Assert-Contains $fitted @('D:\Projects', 'Investigate why', 'some-very-long', "$([char]0x2026) | ", '+12 -3')
 
     # Invalid JSON must not fail.
     [void](Invoke-StatusLine 'not-json')

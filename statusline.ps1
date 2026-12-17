@@ -1,5 +1,5 @@
 # Claude Code Status Line for Windows / PowerShell 7+
-# Version: 1.1.0
+# Version: 1.2.0
 #
 # Claude Code pipes a JSON status payload to stdin on every refresh; this script
 # renders it as up to five ANSI-colored lines. Each line is a list of segment names
@@ -33,9 +33,14 @@ $DebugLog = $false
 $GitFetchRefreshSeconds = 300
 $GitFetchLockTimeoutSeconds = 600
 
-# Long session names, repo names and paths are shortened to 40% of the terminal
-# width (minimum 20). This is used when the width cannot be read.
+# Lines are fitted to the terminal width that Claude Code passes in COLUMNS, minus
+# 4 columns of built-in spacing and twice the statusLine "padding" setting.
+# Paths, session names, repo names and branch names are first capped at 40% of
+# that width, then shortened further (down to $SegmentMinLength) until the line
+# fits; a line that still does not fit is cut with an ellipsis.
+# $SegmentFallbackMaxLength caps those names when no width is available.
 $SegmentFallbackMaxLength = 50
+$SegmentMinLength = 12
 
 # Auto-compact buffer: compaction triggers this many tokens before the end of the
 # auto-compact window ("Autocompact buffer" in /context). Marked dark red at the
@@ -50,7 +55,6 @@ $stdinLogPath = Join-Path $PSScriptRoot 'statusline.stdin.log'
 $script:Ellipsis = [string][char]0x2026    # …
 $script:ResetIcon = [string][char]0x21BB   # ↻
 $script:NowMarker = [string][char]0x25C6   # ◆
-$script:HatchChar = [string][char]0x2592   # ▒ context overhead cells
 
 # Claude Code sends and expects UTF-8; without this, glyphs turn into '?'.
 $script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -58,7 +62,9 @@ $script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 [Console]::OutputEncoding = $script:Utf8NoBom
 $OutputEncoding = $script:Utf8NoBom
 
-# ANSI SGR color sequences.
+# ANSI SGR color sequences. Text uses one light grey ($Grey) for labels such as
+# "Pro", "5h" and "session", and one dark grey ($Dim) for secondary text such as
+# "medium", "i", "o", "cache", "cost" and reset times.
 $script:Esc = [char]27
 $script:Reset = "$($script:Esc)[0m"
 $script:Dim = "$($script:Esc)[90m"
@@ -69,20 +75,35 @@ $script:Red = "$($script:Esc)[31m"
 $script:BrightRed = "$($script:Esc)[91m"
 $script:BrightYellow = "$($script:Esc)[93m"
 $script:Cyan = "$($script:Esc)[36m"
-$script:PastSlot = "$($script:Esc)[38;5;248m"   # elapsed pace-calendar slots
+$script:PastSlot = $script:Grey                 # elapsed pace-calendar slots (same light grey as labels)
+$script:Overhead = $script:PastSlot              # context cells for system prompt, tools, MCP, skills (same grey as past pace slots)
 $script:Unused = "$($script:Esc)[38;5;236m"     # empty bar cells / future slots
 $script:CompactZone = "$($script:Esc)[38;5;52m" # empty context cells in the auto-compact buffer
 $script:Separator = " $($script:Dim)|$($script:Reset) "
 
-# Per-run cache of transcript token totals, keyed by path (see Get-TranscriptTokenTotals).
+# Per-run caches and state: transcript token totals by path (Get-TranscriptTokenTotals),
+# caps and shown lengths of shortenable segments (Build-StatusLine), parsed settings
+# files, repo name and plan name (lines can be rendered several times while fitting).
 $script:TranscriptTotalsCache = @{}
+$script:SegmentLimits = @{}
+$script:SegmentShownLength = @{}
+$script:SettingsFilesCache = @()
+$script:SettingsFilesResolved = $false
+$script:RepoNameCache = $null
+$script:RepoNameResolved = $false
+$script:PlanNameCache = $null
+$script:PlanNameResolved = $false
+$script:AvailableWidthResolved = $false
 
 # ---------------------------------------------------------------------------
 # Text width helpers
 # ---------------------------------------------------------------------------
 
-# Returns the terminal width, or $null when no console is attached.
-function Get-WindowWidth {
+# Terminal width: COLUMNS (set by Claude Code for status line commands), else the
+# console width when run by hand; $null when neither is available.
+function Get-TerminalWidth {
+    $columns = Get-Number $env:COLUMNS
+    if ($columns -gt 0) { return [int]$columns }
     try {
         $width = [Console]::WindowWidth
         if ($width -gt 0) { return $width }
@@ -90,17 +111,74 @@ function Get-WindowWidth {
     return $null
 }
 
-# Max visible length for shortenable text segments.
+# Width a status line may use without being cut by Claude Code: the terminal width
+# minus 4 columns of built-in spacing and the statusLine padding on both sides.
+# $null when the width is unknown. Computed once per run.
+function Get-AvailableWidth {
+    if ($script:AvailableWidthResolved) { return $script:AvailableWidth }
+    $script:AvailableWidthResolved = $true
+    $script:AvailableWidth = $null
+    $width = Get-TerminalWidth
+    if ($width) {
+        $padding = 0
+        $configured = Get-Number (Get-SettingValue 'statusLine.padding')
+        if ($configured -gt 0) { $padding = [int]$configured }
+        $script:AvailableWidth = [math]::Max(20, $width - 4 - 2 * $padding)
+    }
+    return $script:AvailableWidth
+}
+
+# Starting cap for shortenable names (40% of the available width, minimum 20).
 function Get-SegmentMaxLength {
-    $width = Get-WindowWidth
+    $width = Get-AvailableWidth
     if ($null -eq $width) { return $script:SegmentFallbackMaxLength }
     return [math]::Max(20, [int][math]::Floor($width * 0.4))
+}
+
+# Current cap for one shortenable segment; Build-StatusLine lowers it when a line is too long.
+function Get-SegmentLimit([string]$Name) {
+    if ($script:SegmentLimits.ContainsKey($Name)) { return $script:SegmentLimits[$Name] }
+    return Get-SegmentMaxLength
 }
 
 # Shortens text to $max characters, ending with an ellipsis when cut.
 function Limit-SegmentText([string]$Text, [int]$Max) {
     if ([string]::IsNullOrEmpty($Text) -or $Text.Length -le $Max) { return $Text }
     return $Text.Substring(0, [math]::Max(1, $Max - 1)) + $script:Ellipsis
+}
+
+# Shortens a shortenable segment's text to its current cap and records the shown
+# length, so Build-StatusLine knows how much it can still take away.
+function Limit-NamedSegmentText([string]$Name, [string]$Text) {
+    $shown = Limit-SegmentText $Text (Get-SegmentLimit $Name)
+    $script:SegmentShownLength[$Name] = if ($shown) { $shown.Length } else { 0 }
+    return $shown
+}
+
+# Visible length of text with ANSI color codes removed.
+function Get-VisibleLength([string]$Text) {
+    return ([regex]::Replace($Text, "$([char]27)\[[0-9;]*m", '')).Length
+}
+
+# Cuts ANSI-colored text to $Max visible characters, ending with an ellipsis.
+# Color codes are kept intact and colors are reset at the end.
+function Limit-AnsiText([string]$Text, [int]$Max) {
+    if ((Get-VisibleLength $Text) -le $Max) { return $Text }
+    $result = [System.Text.StringBuilder]::new()
+    $visible = 0
+    $index = 0
+    while ($index -lt $Text.Length -and $visible -lt ($Max - 1)) {
+        $match = [regex]::Match($Text.Substring($index), "^$([char]27)\[[0-9;]*m")
+        if ($match.Success) {
+            [void]$result.Append($match.Value)
+            $index += $match.Length
+            continue
+        }
+        [void]$result.Append($Text[$index])
+        $visible++
+        $index++
+    }
+    return $result.ToString() + $script:Reset + $script:Ellipsis
 }
 
 # Appends timestamped raw stdin to statusline.stdin.log when debug logging is on.
@@ -347,6 +425,38 @@ function Get-WorkspacePath($Payload) {
 # Auto-compact window (what the context percentage is measured against)
 # ---------------------------------------------------------------------------
 
+# Claude Code settings files, parsed, from highest precedence: managed, project local,
+# project, user. Missing or unreadable files are skipped. Read once per run.
+function Get-SettingsFiles($Payload) {
+    if ($script:SettingsFilesResolved) { return ,$script:SettingsFilesCache }
+    $projectDir = [string](Get-Field $Payload 'workspace.project_dir')
+    if ([string]::IsNullOrWhiteSpace($projectDir)) { $projectDir = Get-WorkspacePath $Payload }
+    $paths = @(
+        $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'ClaudeCode\managed-settings.json' })
+        $(if ($projectDir) { Join-Path $projectDir '.claude\settings.local.json' })
+        $(if ($projectDir) { Join-Path $projectDir '.claude\settings.json' })
+        (Join-Path $HOME '.claude\settings.json')
+    )
+    $parsed = [System.Collections.Generic.List[object]]::new()
+    foreach ($path in $paths) {
+        if (-not $path -or -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
+        try { $settings = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable } catch { continue }
+        if ($settings -is [System.Collections.IDictionary]) { $parsed.Add($settings) }
+    }
+    $script:SettingsFilesCache = $parsed.ToArray()
+    $script:SettingsFilesResolved = $true
+    return ,$script:SettingsFilesCache
+}
+
+# First value of a dotted settings path ('statusLine.padding') in precedence order, or $null.
+function Get-SettingValue([string]$Path) {
+    foreach ($settings in (Get-SettingsFiles $script:Payload)) {
+        $value = Get-Field $settings $Path
+        if ($null -ne $value) { return $value }
+    }
+    return $null
+}
+
 # Parses an auto-compact window value: 400000, "400k", "1M" -> tokens; "auto" -> 'auto'.
 function ConvertTo-WindowTokens($Value) {
     if ($null -eq $Value) { return $null }
@@ -374,19 +484,7 @@ function Get-ConfiguredCompactWindow($Payload) {
     if ($fromEnv) { return $fromEnv }
 
     $modelId = [string](Get-Field $Payload 'model.id')
-    $projectDir = [string](Get-Field $Payload 'workspace.project_dir')
-    if ([string]::IsNullOrWhiteSpace($projectDir)) { $projectDir = Get-WorkspacePath $Payload }
-    $files = @(
-        $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'ClaudeCode\managed-settings.json' })
-        $(if ($projectDir) { Join-Path $projectDir '.claude\settings.local.json' })
-        $(if ($projectDir) { Join-Path $projectDir '.claude\settings.json' })
-        (Join-Path $HOME '.claude\settings.json')
-    )
-    foreach ($file in $files) {
-        if (-not $file -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
-        $settings = $null
-        try { $settings = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json -AsHashtable } catch { continue }
-        if ($settings -isnot [System.Collections.IDictionary]) { continue }
+    foreach ($settings in (Get-SettingsFiles $Payload)) {
         $perModel = $null
         $modelSettings = $settings['modelSettings']
         if ($modelId -and $modelSettings -is [System.Collections.IDictionary] -and $modelSettings[$modelId] -is [System.Collections.IDictionary]) {
@@ -427,8 +525,9 @@ function Get-CompactWindow($Payload, $ContextSize) {
 # Segments: context bar, tokens, time, plan, cost
 # ---------------------------------------------------------------------------
 
-# Context bar: 20 cells, "▒▒▉▉▉▉▉▉░░░░░░░░░░▉▉ 42% of 400K (1M)".
-# Hatched cells at the start are the fixed overhead (system prompt, tools, MCP, skills).
+# Context bar: 20 cells, "▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 42% of 400K (1M)":
+#   [light grey overhead] [usage: green/yellow/red] [dark grey empty] [dark red auto-compact buffer]
+# The light grey cells at the start are the fixed overhead (system prompt, tools, MCP, skills).
 # The bar and percentage are Claude Code's own used_percentage, which is measured
 # against the auto-compact window (400K), so that window is the light grey size label and
 # the model's full window follows in dark grey. Without a smaller window, only the
@@ -445,7 +544,7 @@ function Get-ContextBar($Payload) {
     $window = if ($compactWindow) { $compactWindow } else { $rawSize }
     $sizeLabel = ''
     if ($window) {
-        $sizeLabel = " of $($script:Grey)$(Format-CompactNumber $window)$($script:Reset)"
+        $sizeLabel = " $($script:Grey)of $(Format-CompactNumber $window)$($script:Reset)"
         if ($compactWindow) { $sizeLabel += " $($script:Dim)($(Format-CompactNumber $rawSize))$($script:Reset)" }
     }
 
@@ -459,7 +558,7 @@ function Get-ContextBar($Payload) {
         $bufferCells = [int][math]::Round($script:AutoCompactBufferTokens / $window * $width, 0, [MidpointRounding]::AwayFromZero)
         $bufferCells = [math]::Max(1, [math]::Min($width, $bufferCells))
     }
-    # Fixed overhead (system prompt, tools, MCP tools and instructions, skills) as hatched
+    # Fixed overhead (system prompt, tools, MCP tools and instructions, skills) as light grey
     # cells at the start of the filled part. Estimated as the prompt size of the
     # session's first API call, which holds little else (see Get-TranscriptTokenTotals).
     $overheadCells = 0
@@ -477,7 +576,7 @@ function Get-ContextBar($Payload) {
     $emptyCount = $width - $filled
     $redEmpty = [math]::Min($emptyCount, $bufferCells)
     $fillColor = Get-PercentColor $used
-    $bar = "$fillColor$($script:HatchChar * $overheadCells)$($char * ($filled - $overheadCells))$($script:Reset)" +
+    $bar = "$($script:Overhead)$($char * $overheadCells)$($script:Reset)$fillColor$($char * ($filled - $overheadCells))$($script:Reset)" +
         "$($script:Unused)$($char * ($emptyCount - $redEmpty))$($script:Reset)" +
         "$($script:CompactZone)$($char * $redEmpty)$($script:Reset)"
 
@@ -522,11 +621,11 @@ function Get-TranscriptTokenTotals([string]$Path) {
 
 # Does the work for Get-TranscriptTokenTotals (uncached).
 function Read-TranscriptTokenTotals([string]$Path) {
-    if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $null }
 
     $stateDirectory = Join-Path (Get-StatuslineStateRoot) 'session-tokens'
-    $statePath = Join-Path $stateDirectory ((Get-Sha256Hex $path.ToLowerInvariant()) + '.json')
-    $length = (Get-Item -LiteralPath $path).Length
+    $statePath = Join-Path $stateDirectory ((Get-Sha256Hex $Path.ToLowerInvariant()) + '.json')
+    $length = (Get-Item -LiteralPath $Path).Length
 
     # Load saved state; start over if it is missing, corrupt, or the file shrank (rewritten).
     $state = $null
@@ -547,7 +646,7 @@ function Read-TranscriptTokenTotals([string]$Path) {
 
     # Read only the bytes appended since the saved offset. FileShare.ReadWrite lets
     # Claude Code keep writing to the file meanwhile.
-    $stream = [System.IO.FileStream]::new($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $stream = [System.IO.FileStream]::new($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
     try {
         [void]$stream.Seek([long]$state.Offset, [System.IO.SeekOrigin]::Begin)
         $buffer = [byte[]]::new($length - [long]$state.Offset)
@@ -653,7 +752,7 @@ function Get-TokenSummary($Payload) {
     $parts.Add((Format-TokenValue 'o' $totals.Output))
     if ([long]$totals.CacheWrite -gt 0) { $parts.Add((Format-TokenValue 'cache w' $totals.CacheWrite)) }
     if ([long]$totals.CacheRead -gt 0) { $parts.Add((Format-TokenValue 'cache r' $totals.CacheRead)) }
-    return "session $($parts -join ' ')"
+    return "$($script:Grey)session$($script:Reset) $($parts -join ' ')"
 }
 
 # Time spent: "API 2m session 7h 17m" (API wait time and wall-clock session time).
@@ -672,7 +771,16 @@ function Get-DurationSegment($Payload) {
 
 # Subscription plan ("Pro", "Max") from Claude Code's local credentials file.
 # Only subscriptionType is read; no token or secret leaves this function.
+# Cached: Build-StatusLine may render the line several times while fitting it.
 function Get-PlanName {
+    if ($script:PlanNameResolved) { return $script:PlanNameCache }
+    $script:PlanNameCache = Find-PlanName
+    $script:PlanNameResolved = $true
+    return $script:PlanNameCache
+}
+
+# Does the work for Get-PlanName (uncached).
+function Find-PlanName {
     try {
         $path = Join-Path $HOME '.claude/.credentials.json'
         if (-not (Test-Path -LiteralPath $path)) { return $null }
@@ -687,7 +795,7 @@ function Get-CostSegment($Payload) {
     $cost = Get-Number (Get-Field $Payload 'cost.total_cost_usd')
     if ($null -eq $cost) { return $null }
     $amount = '$' + $cost.ToString('0.00', [cultureinfo]::InvariantCulture)
-    return "$($script:Grey)cost$($script:Reset) $($script:Yellow)$amount$($script:Reset)"
+    return "$($script:Dim)cost$($script:Reset) $($script:Yellow)$amount$($script:Reset)"
 }
 
 # ---------------------------------------------------------------------------
@@ -769,7 +877,7 @@ function Get-PaceMeter($UsedPercentage, [double]$SecondsLeft, [double]$WindowSec
     # Within half a percent of an even pace.
     if ([math]::Abs($diff) -lt 0.5 -or -not $deltaTime) {
         $cal = "$past$($char * $nowIndex)$($script:NowMarker)$rst$future$($char * $futureCount)$rst"
-        return "$cal on pace"
+        return "$cal $($script:Grey)on pace$rst"
     }
 
     # Ahead: the gap first fills the rest of the current slot, then spills into future slots.
@@ -860,6 +968,15 @@ function Get-LinesChanged($Payload) {
 
 # "owner/name": from workspace.repo in the payload, else parsed from a GitHub origin URL.
 function Get-RepoName($Payload, [string]$WorkspacePath) {
+    # Cached: Build-StatusLine may render the line several times while fitting it.
+    if ($script:RepoNameResolved) { return $script:RepoNameCache }
+    $script:RepoNameCache = Find-RepoName $Payload $WorkspacePath
+    $script:RepoNameResolved = $true
+    return $script:RepoNameCache
+}
+
+# Does the work for Get-RepoName (uncached).
+function Find-RepoName($Payload, [string]$WorkspacePath) {
     $owner = Get-SafeText (Get-Field $Payload 'workspace.repo.owner')
     $name = Get-SafeText (Get-Field $Payload 'workspace.repo.name')
     if ($owner -and $name) { return "$owner/$name" }
@@ -947,7 +1064,7 @@ function Get-GitSync($Snapshot) {
 function Get-GitDetail($Snapshot) {
     if ($null -eq $Snapshot) { return $null }
     $parts = [System.Collections.Generic.List[string]]::new()
-    if ($Snapshot.Branch) { $parts.Add((Limit-SegmentText $Snapshot.Branch (Get-SegmentMaxLength))) }
+    if ($Snapshot.Branch) { $parts.Add((Limit-NamedSegmentText 'git_detail' $Snapshot.Branch)) }
     if ($Snapshot.Conflicts -gt 0) { $parts.Add("!$($Snapshot.Conflicts) conflicts") }
     if ($Snapshot.Staged -gt 0) { $parts.Add("+$($Snapshot.Staged) staged") }
     if ($Snapshot.Unstaged -gt 0) { $parts.Add("~$($Snapshot.Unstaged) unstaged") }
@@ -978,15 +1095,15 @@ function Resolve-Segment([string]$Name, $Payload, $GitSnapshot, [string]$Workspa
         'last_call_tokens' { return Get-LastCallTokens $Payload }
         'tokens' { return Get-TokenSummary $Payload }
         'duration' { return Get-DurationSegment $Payload }
-        'path' { return "$($script:Grey)$(Limit-SegmentText $WorkspacePath (Get-SegmentMaxLength))$($script:Reset)" }
+        'path' { return "$($script:Grey)$(Limit-NamedSegmentText 'path' $WorkspacePath)$($script:Reset)" }
         'session_name' {
             $sessionName = Get-SafeText (Get-Field $Payload 'session_name')
-            if ($sessionName) { return "$($script:Dim)$(Limit-SegmentText $sessionName (Get-SegmentMaxLength))$($script:Reset)" }
+            if ($sessionName) { return "$($script:Dim)$(Limit-NamedSegmentText 'session_name' $sessionName)$($script:Reset)" }
         }
         'lines_changed' { return Get-LinesChanged $Payload }
         'repo_name' {
             $repo = Get-RepoName $Payload $WorkspacePath
-            if ($repo) { return Limit-SegmentText $repo (Get-SegmentMaxLength) }
+            if ($repo) { return Limit-NamedSegmentText 'repo_name' $repo }
         }
         'git_sync' { return Get-GitSync $GitSnapshot }
         'git_detail' { return Get-GitDetail $GitSnapshot }
@@ -1027,9 +1144,9 @@ function Join-StatusSegments([string[]]$Segments, [string[]]$Names) {
     return $result.ToString()
 }
 
-# Renders one line: resolves each segment (a failing segment is skipped, never fatal),
-# adds the optional section labels, and joins the results.
-function Build-StatusLine([object[]]$Layout, $Payload, $GitSnapshot, [string]$WorkspacePath) {
+# Resolves the segments of one line (a failing segment is skipped, never fatal) and
+# adds the optional section labels. Returns parallel arrays of names and texts.
+function Resolve-LineSegments([object[]]$Layout, $Payload, $GitSnapshot, [string]$WorkspacePath) {
     $segments = [System.Collections.Generic.List[string]]::new()
     $names = [System.Collections.Generic.List[string]]::new()
     $tokenLabelAdded = $false
@@ -1047,7 +1164,40 @@ function Build-StatusLine([object[]]$Layout, $Payload, $GitSnapshot, [string]$Wo
         $segments.Add([string]$value)
         $names.Add([string]$name)
     }
-    return Join-StatusSegments $segments.ToArray() $names.ToArray()
+    return @{ Names = $names.ToArray(); Segments = $segments.ToArray() }
+}
+
+# Renders one line and fits it to the available width:
+#   1. Shortenable names (path, session name, repo name, branch) start at 40% of the width.
+#   2. While the line is too long, the longest of them on this line is shortened by the
+#      overflow, but not below $SegmentMinLength, and the line is rendered again.
+#   3. If it still does not fit (fixed-width content such as bars), it is cut with "…".
+# Without a known width, only step 1 applies (with $SegmentFallbackMaxLength).
+function Build-StatusLine([object[]]$Layout, $Payload, $GitSnapshot, [string]$WorkspacePath) {
+    $available = Get-AvailableWidth
+    for ($attempt = 0; $attempt -lt 10; $attempt++) {
+        $script:SegmentShownLength = @{}
+        $resolved = Resolve-LineSegments $Layout $Payload $GitSnapshot $WorkspacePath
+        $line = Join-StatusSegments $resolved.Segments $resolved.Names
+        if ($null -eq $available) { return $line }
+        $overflow = (Get-VisibleLength $line) - $available
+        if ($overflow -le 0) { return $line }
+
+        # Pick the longest shortenable name on this line that can still give up characters.
+        $candidate = $null
+        $candidateLength = 0
+        foreach ($name in $resolved.Names) {
+            if (-not $script:SegmentShownLength.ContainsKey($name)) { continue }
+            $length = $script:SegmentShownLength[$name]
+            if ($length -gt $script:SegmentMinLength -and $length -gt $candidateLength) {
+                $candidate = $name
+                $candidateLength = $length
+            }
+        }
+        if ($null -eq $candidate) { break }
+        $script:SegmentLimits[$candidate] = [math]::Max($script:SegmentMinLength, $candidateLength - $overflow)
+    }
+    return Limit-AnsiText $line $available
 }
 
 # ---------------------------------------------------------------------------
@@ -1067,6 +1217,7 @@ try {
 } catch {
     $payload = $null
 }
+$script:Payload = $payload   # for settings lookups that have no payload parameter
 
 # Run git only if a git segment is in the layout; refresh remote refs in the background.
 $workspacePath = Get-WorkspacePath $payload
