@@ -1,5 +1,5 @@
 # Claude Code Status Line for Windows / PowerShell 7+
-# Version: 1.0.0
+# Version: 1.1.0
 #
 # Claude Code pipes a JSON status payload to stdin on every refresh; this script
 # renders it as up to five ANSI-colored lines. Each line is a list of segment names
@@ -13,10 +13,10 @@ $ProgressPreference = 'SilentlyContinue'
 # ---------------------------------------------------------------------------
 
 # Segment layout, one array per output line. Empty lines are not printed.
-$Line1Layout = @('model', 'mode', 'context_bar', 'last_call_tokens', 'tokens', 'duration')
+$Line1Layout = @('model', 'mode', 'context_bar', 'tokens', 'duration', 'cost')
 $Line2Layout = @('path', 'added_dirs', 'session_name', 'lines_changed')
 $Line3Layout = @('repo_name', 'git_sync', 'git_detail')
-$Line4Layout = @('rate_limits', 'cost', 'version')
+$Line4Layout = @('rate_limits')   # add 'version' to show the Claude Code version
 $Line5Layout = @()
 
 # $true prefixes groups with "Tokens:", "Time:" and "Usage:".
@@ -37,6 +37,11 @@ $GitFetchLockTimeoutSeconds = 600
 # width (minimum 20). This is used when the width cannot be read.
 $SegmentFallbackMaxLength = 50
 
+# Auto-compact buffer: compaction triggers this many tokens before the end of the
+# auto-compact window ("Autocompact buffer" in /context). Marked dark red at the
+# end of the context bar; 0 hides the marker.
+$AutoCompactBufferTokens = 33000
+
 # ---------------------------------------------------------------------------
 # Constants: glyphs, encoding, colors
 # ---------------------------------------------------------------------------
@@ -45,6 +50,7 @@ $stdinLogPath = Join-Path $PSScriptRoot 'statusline.stdin.log'
 $script:Ellipsis = [string][char]0x2026    # …
 $script:ResetIcon = [string][char]0x21BB   # ↻
 $script:NowMarker = [string][char]0x25C6   # ◆
+$script:HatchChar = [string][char]0x2592   # ▒ context overhead cells
 
 # Claude Code sends and expects UTF-8; without this, glyphs turn into '?'.
 $script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
@@ -65,7 +71,11 @@ $script:BrightYellow = "$($script:Esc)[93m"
 $script:Cyan = "$($script:Esc)[36m"
 $script:PastSlot = "$($script:Esc)[38;5;248m"   # elapsed pace-calendar slots
 $script:Unused = "$($script:Esc)[38;5;236m"     # empty bar cells / future slots
+$script:CompactZone = "$($script:Esc)[38;5;52m" # empty context cells in the auto-compact buffer
 $script:Separator = " $($script:Dim)|$($script:Reset) "
+
+# Per-run cache of transcript token totals, keyed by path (see Get-TranscriptTokenTotals).
+$script:TranscriptTotalsCache = @{}
 
 # ---------------------------------------------------------------------------
 # Text width helpers
@@ -290,7 +300,7 @@ function Get-PercentColor($Value) {
 function Format-Percent($Value) {
     $number = Get-Number $Value
     if ($null -eq $number) { return $null }
-    $number = [math]::Max(0, [math]::Min(100, $number))
+    $number = [math]::Max(0.0, [math]::Min(100.0, $number))
     return ([math]::Round($number, 0, [MidpointRounding]::AwayFromZero)).ToString('0', [cultureinfo]::InvariantCulture) + '%'
 }
 
@@ -298,10 +308,20 @@ function Format-Percent($Value) {
 function Get-Bar($Value, [int]$Width = 10) {
     $number = Get-Number $Value
     if ($null -eq $number) { return $null }
-    $number = [math]::Max(0, [math]::Min(100, $number))
+    $number = [math]::Max(0.0, [math]::Min(100.0, $number))
     $filled = [int][math]::Round($number * $Width / 100, 0, [MidpointRounding]::AwayFromZero)
     $color = Get-PercentColor $number
     return "$color" + ('▉' * $filled) + "$($script:Reset)$($script:Unused)" + ('▉' * ($Width - $filled)) + "$($script:Reset)"
+}
+
+# Compact duration, never hidden: "-" (no data), "<1m", "1m", "11m", "1h34m" (rounded down).
+function Format-ShortDuration($Milliseconds) {
+    $number = Get-Number $Milliseconds
+    if ($null -eq $number -or $number -lt 0) { return '-' }
+    $minutes = [long][math]::Floor($number / 60000)
+    if ($minutes -lt 1) { return '<1m' }
+    if ($minutes -lt 60) { return "${minutes}m" }
+    return "$([long][math]::Floor($minutes / 60))h$($minutes % 60)m"
 }
 
 # Milliseconds as "54m" or "7h 17m"; $null under 30 seconds.
@@ -324,24 +344,147 @@ function Get-WorkspacePath($Payload) {
 }
 
 # ---------------------------------------------------------------------------
-# Segments: model, context, tokens, time, cost
+# Auto-compact window (what the context percentage is measured against)
 # ---------------------------------------------------------------------------
 
-# Context bar: "▉▉▉ 26% 1M [200K+]". The percentage is Claude Code's own
-# used_percentage; the size is context_window_size.
+# Parses an auto-compact window value: 400000, "400k", "1M" -> tokens; "auto" -> 'auto'.
+function ConvertTo-WindowTokens($Value) {
+    if ($null -eq $Value) { return $null }
+    $text = ([string]$Value).Trim()
+    if ($text -ieq 'auto') { return 'auto' }
+    if ($text -match '^(?<n>\d+(?:\.\d+)?)\s*(?<unit>[kKmM]?)$') {
+        $number = Get-Number $Matches.n
+        switch ($Matches.unit.ToLowerInvariant()) {
+            'k' { $number *= 1000 }
+            'm' { $number *= 1000000 }
+        }
+        if ($number -gt 0) { return $number }
+    }
+    return $null
+}
+
+# Configured auto-compact window, in the order Claude Code applies it:
+# CLAUDE_CODE_AUTO_COMPACT_WINDOW, then settings files from highest precedence
+# (managed, project local, project, user). Within a file, modelSettings.<model id>
+# (what /autocompact saves) beats a top-level autoCompactWindow.
+# Returns tokens, 'auto', or $null when nothing is set. The one-launch
+# `claude --autocompact` flag is not visible to the status line.
+function Get-ConfiguredCompactWindow($Payload) {
+    $fromEnv = ConvertTo-WindowTokens $env:CLAUDE_CODE_AUTO_COMPACT_WINDOW
+    if ($fromEnv) { return $fromEnv }
+
+    $modelId = [string](Get-Field $Payload 'model.id')
+    $projectDir = [string](Get-Field $Payload 'workspace.project_dir')
+    if ([string]::IsNullOrWhiteSpace($projectDir)) { $projectDir = Get-WorkspacePath $Payload }
+    $files = @(
+        $(if ($env:ProgramFiles) { Join-Path $env:ProgramFiles 'ClaudeCode\managed-settings.json' })
+        $(if ($projectDir) { Join-Path $projectDir '.claude\settings.local.json' })
+        $(if ($projectDir) { Join-Path $projectDir '.claude\settings.json' })
+        (Join-Path $HOME '.claude\settings.json')
+    )
+    foreach ($file in $files) {
+        if (-not $file -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { continue }
+        $settings = $null
+        try { $settings = Get-Content -Raw -LiteralPath $file | ConvertFrom-Json -AsHashtable } catch { continue }
+        if ($settings -isnot [System.Collections.IDictionary]) { continue }
+        $perModel = $null
+        $modelSettings = $settings['modelSettings']
+        if ($modelId -and $modelSettings -is [System.Collections.IDictionary] -and $modelSettings[$modelId] -is [System.Collections.IDictionary]) {
+            $perModel = ConvertTo-WindowTokens $modelSettings[$modelId]['autoCompactWindow']
+        }
+        if ($perModel) { return $perModel }
+        $topLevel = ConvertTo-WindowTokens $settings['autoCompactWindow']
+        if ($topLevel) { return $topLevel }
+    }
+    return $null
+}
+
+# Effective auto-compact window in tokens, or $null when it is the full context window.
+# Uses the configured value when set; otherwise (no setting, or 'auto') infers it from
+# the payload, since used_percentage is total_input_tokens as a percentage of the
+# auto-compact window. The inferred value is snapped to 50K (used_percentage is a
+# whole number) and only trusted from 5% up, where that rounding error is small.
+function Get-CompactWindow($Payload, $ContextSize) {
+    $size = Get-Number $ContextSize
+    $window = Get-ConfiguredCompactWindow $Payload
+    if ($window -eq 'auto' -or $null -eq $window) {
+        $window = $null
+        $total = Get-Number (Get-Field $Payload 'context_window.total_input_tokens')
+        $pct = Get-Number (Get-Field $Payload 'context_window.used_percentage')
+        if ($total -gt 0 -and $pct -ge 5) {
+            $window = [math]::Round($total * 100 / $pct / 50000, 0, [MidpointRounding]::AwayFromZero) * 50000
+        }
+    }
+    if ($null -eq $window -or $window -le 0) { return $null }
+    if ($size -gt 0) {
+        $window = [math]::Min($window, $size)          # capped at the model's window
+        if ($window -ge $size * 0.95) { return $null } # effectively the full window
+    }
+    return $window
+}
+
+# ---------------------------------------------------------------------------
+# Segments: context bar, tokens, time, plan, cost
+# ---------------------------------------------------------------------------
+
+# Context bar: 20 cells, "▒▒▉▉▉▉▉▉░░░░░░░░░░▉▉ 42% of 400K (1M)".
+# Hatched cells at the start are the fixed overhead (system prompt, tools, MCP, skills).
+# The bar and percentage are Claude Code's own used_percentage, which is measured
+# against the auto-compact window (400K), so that window is the light grey size label and
+# the model's full window follows in dark grey. Without a smaller window, only the
+# model window is shown. Empty cells inside the auto-compact buffer at the end of
+# the window are dark red: compaction triggers where that red zone starts.
 function Get-ContextBar($Payload) {
     $percentage = Get-Field $Payload 'context_window.used_percentage'
     $displayPercentage = Format-Percent $percentage
     if ($null -eq $displayPercentage) { return $null }
-    $bar = Get-Bar $percentage
-    $size = Format-CompactNumber (Get-Field $Payload 'context_window.context_window_size')
-    if ($size) { $size = " $size" }
-    $warning = ''
-    if ((Get-Field $Payload 'exceeds_200k_tokens') -eq $true) { $warning = " $($script:Yellow)200K+$($script:Reset)" }
-    return "$bar $displayPercentage$size$warning"
+
+    # Window the percentage refers to, and the size label.
+    $rawSize = Get-Number (Get-Field $Payload 'context_window.context_window_size')
+    $compactWindow = if ($rawSize) { Get-CompactWindow $Payload $rawSize } else { $null }
+    $window = if ($compactWindow) { $compactWindow } else { $rawSize }
+    $sizeLabel = ''
+    if ($window) {
+        $sizeLabel = " of $($script:Grey)$(Format-CompactNumber $window)$($script:Reset)"
+        if ($compactWindow) { $sizeLabel += " $($script:Dim)($(Format-CompactNumber $rawSize))$($script:Reset)" }
+    }
+
+    # Bar: filled cells in the percentage color; empty cells dark grey, or dark red
+    # inside the auto-compact buffer.
+    $width = 20
+    $used = [math]::Max(0.0, [math]::Min(100.0, (Get-Number $percentage)))
+    $filled = [int][math]::Round($used * $width / 100, 0, [MidpointRounding]::AwayFromZero)
+    $bufferCells = 0
+    if ($window -gt 0 -and $script:AutoCompactBufferTokens -gt 0) {
+        $bufferCells = [int][math]::Round($script:AutoCompactBufferTokens / $window * $width, 0, [MidpointRounding]::AwayFromZero)
+        $bufferCells = [math]::Max(1, [math]::Min($width, $bufferCells))
+    }
+    # Fixed overhead (system prompt, tools, MCP tools and instructions, skills) as hatched
+    # cells at the start of the filled part. Estimated as the prompt size of the
+    # session's first API call, which holds little else (see Get-TranscriptTokenTotals).
+    $overheadCells = 0
+    $baseline = $null
+    try {
+        $mainTotals = Get-TranscriptTokenTotals ([string](Get-Field $Payload 'transcript_path'))
+        if ($mainTotals) { $baseline = Get-Number $mainTotals.Baseline }
+    } catch { $baseline = $null }
+    if ($baseline -gt 0 -and $window -gt 0) {
+        $overheadCells = [int][math]::Round($baseline / $window * $width, 0, [MidpointRounding]::AwayFromZero)
+        $overheadCells = [math]::Min($filled, $overheadCells)
+    }
+
+    $char = [string][char]0x2589
+    $emptyCount = $width - $filled
+    $redEmpty = [math]::Min($emptyCount, $bufferCells)
+    $fillColor = Get-PercentColor $used
+    $bar = "$fillColor$($script:HatchChar * $overheadCells)$($char * ($filled - $overheadCells))$($script:Reset)" +
+        "$($script:Unused)$($char * ($emptyCount - $redEmpty))$($script:Reset)" +
+        "$($script:CompactZone)$($char * $redEmpty)$($script:Reset)"
+
+    return "$bar $displayPercentage$sizeLabel"
 }
 
-# Latest API call: "prompt i 2 o 1.5K cache w 2.3K cache r 101.6K" (zero values hidden).
+# Latest API call: "i 2 o 1.5K cache w 2.3K cache r 101.6K" (zero values hidden).
 # While a response is still streaming, output_tokens can briefly be a partial count.
 function Get-LastCallTokens($Payload) {
     $usage = Get-Field $Payload 'context_window.current_usage'
@@ -359,20 +502,26 @@ function Get-LastCallTokens($Payload) {
         }
     }
     if ($parts.Count -eq 0) { return $null }
-    return "prompt $($parts -join ' ')"
+    return $parts -join ' '
 }
 
-# Cumulative API token usage for the session, summed from the transcript JSONL.
-# Claude Code's context_window.total_input_tokens / total_output_tokens hold the
-# last call's prompt size and output, not session totals, so they are not used.
-# The transcript is read incrementally: a state file remembers the byte offset and
+# API token usage summed from one transcript JSONL file.
+# The file is read incrementally: a state file remembers the byte offset and
 # running totals, so each refresh only parses lines appended since the last one.
 # One API response is written as several lines (one per content block) that share
-# message.id and carry the same usage, so it is counted once. Subagent (sidechain)
-# calls are excluded.
-function Get-SessionTokenTotals($Payload) {
-    $path = [string](Get-Field $Payload 'transcript_path')
-    if ([string]::IsNullOrWhiteSpace($path)) { return $null }
+# message.id and carry the same usage, so it is counted once.
+# Returns Input, Output, CacheWrite, CacheRead and Baseline (first call's prompt size).
+function Get-TranscriptTokenTotals([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
+    # Both the context bar and the token totals ask for the main transcript; read it once per run.
+    if ($script:TranscriptTotalsCache.ContainsKey($Path)) { return $script:TranscriptTotalsCache[$Path] }
+    $result = Read-TranscriptTokenTotals $Path
+    $script:TranscriptTotalsCache[$Path] = $result
+    return $result
+}
+
+# Does the work for Get-TranscriptTokenTotals (uncached).
+function Read-TranscriptTokenTotals([string]$Path) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { return $null }
 
     $stateDirectory = Join-Path (Get-StatuslineStateRoot) 'session-tokens'
@@ -384,8 +533,10 @@ function Get-SessionTokenTotals($Payload) {
     if (Test-Path -LiteralPath $statePath) {
         try { $state = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json -AsHashtable } catch { $state = $null }
     }
-    if ($null -eq $state -or $null -eq $state.Offset -or [long]$state.Offset -gt $length) {
-        $state = @{ Offset = 0; RecentIds = @(); Input = 0; Output = 0; CacheWrite = 0; CacheRead = 0 }
+    # Version 3: Baseline is recorded only for the first counted call; older
+    # state files (including ones with a wrong Baseline) are rebuilt once.
+    if ($null -eq $state -or $state.Version -ne 3 -or $null -eq $state.Offset -or [long]$state.Offset -gt $length) {
+        $state = @{ Version = 3; Offset = 0; RecentIds = @(); Input = 0; Output = 0; CacheWrite = 0; CacheRead = 0; Baseline = $null }
     }
     if ([long]$state.Offset -ge $length) { return $state }
 
@@ -422,7 +573,7 @@ function Get-SessionTokenTotals($Payload) {
         $entry = $null
         try { $entry = ConvertFrom-Json -InputObject $line -AsHashtable -ErrorAction Stop } catch { continue }
         if ($entry -isnot [System.Collections.IDictionary]) { continue }
-        if ($entry['type'] -ne 'assistant' -or $entry['isSidechain'] -eq $true) { continue }
+        if ($entry['type'] -ne 'assistant') { continue }
         $message = $entry['message']
         if ($message -isnot [System.Collections.IDictionary]) { continue }
         $usage = $message['usage']
@@ -434,6 +585,13 @@ function Get-SessionTokenTotals($Payload) {
             if ($recentIds.Contains($id)) { continue }
             $recentIds.Add($id)
             if ($recentIds.Count -gt 50) { $recentIds.RemoveAt(0) }
+        }
+
+        # Baseline: prompt size (input + cache write + cache read) of the first API call.
+        # It holds the system prompt, tools, MCP tools and instructions, skills, and
+        # only the first message, so it approximates the fixed context overhead.
+        if ($null -eq $state.Baseline -and ([long]$state.Input + [long]$state.Output + [long]$state.CacheWrite + [long]$state.CacheRead) -eq 0) {
+            $state.Baseline = [long](Get-Number $usage['input_tokens']) + [long](Get-Number $usage['cache_creation_input_tokens']) + [long](Get-Number $usage['cache_read_input_tokens'])
         }
 
         foreach ($pair in @(
@@ -459,6 +617,31 @@ function Get-SessionTokenTotals($Payload) {
     return $state
 }
 
+# Cumulative API token usage for the session: the main transcript plus every subagent
+# transcript (<session>/subagents/agent-*.jsonl next to it), whatever model they ran on.
+# Claude Code's context_window.total_input_tokens / total_output_tokens hold the
+# last call's prompt size and output, not session totals, so they are not used.
+# Not included: background helper calls that Claude Code does not write to any
+# transcript (such as session title generation).
+function Get-SessionTokenTotals($Payload) {
+    $path = [string](Get-Field $Payload 'transcript_path')
+    if ([string]::IsNullOrWhiteSpace($path)) { return $null }
+    $main = Get-TranscriptTokenTotals $path
+    if ($null -eq $main) { return $null }
+
+    $totals = @{ Input = [long]$main.Input; Output = [long]$main.Output; CacheWrite = [long]$main.CacheWrite; CacheRead = [long]$main.CacheRead }
+    $subagentDirectory = Join-Path ([System.IO.Path]::ChangeExtension($path, $null)) 'subagents'
+    if (Test-Path -LiteralPath $subagentDirectory -PathType Container) {
+        foreach ($file in Get-ChildItem -LiteralPath $subagentDirectory -Filter 'agent-*.jsonl' -File) {
+            $sub = $null
+            try { $sub = Get-TranscriptTokenTotals $file.FullName } catch { $sub = $null }
+            if ($null -eq $sub) { continue }
+            foreach ($key in @('Input', 'Output', 'CacheWrite', 'CacheRead')) { $totals[$key] += [long]$sub[$key] }
+        }
+    }
+    return $totals
+}
+
 # Session totals: "session i 88 o 18.8K cache w 177.4K cache r 2.6M" (cache parts only when > 0).
 function Get-TokenSummary($Payload) {
     $totals = $null
@@ -474,13 +657,15 @@ function Get-TokenSummary($Payload) {
 }
 
 # Time spent: "API 2m session 7h 17m" (API wait time and wall-clock session time).
+# API time is always shown when a payload exists ("-" when the field is missing);
+# session time from 30 seconds. 'require-both' hides the segment unless both have data.
 function Get-DurationSegment($Payload) {
-    $api = Format-Duration (Get-Field $Payload 'cost.total_api_duration_ms')
+    if ($null -eq $Payload) { return $null }
+    $api = Format-ShortDuration (Get-Field $Payload 'cost.total_api_duration_ms')
     $session = Format-Duration (Get-Field $Payload 'cost.total_duration_ms')
-    if (-not $api -and -not $session) { return $null }
-    if ($script:DurationFallbackMode -eq 'require-both' -and -not ($api -and $session)) { return $null }
+    if ($script:DurationFallbackMode -eq 'require-both' -and ($api -eq '-' -or -not $session)) { return $null }
     $parts = [System.Collections.Generic.List[string]]::new()
-    if ($api) { $parts.Add("$($script:Dim)API$($script:Reset) $($script:Cyan)$api$($script:Reset)") }
+    $parts.Add("$($script:Dim)API$($script:Reset) $($script:Cyan)$api$($script:Reset)")
     if ($session) { $parts.Add("$($script:Dim)session$($script:Reset) $session") }
     return $parts -join ' '
 }
@@ -647,7 +832,7 @@ function Get-RateLimitSegment($Payload) {
 # Segments: mode, lines changed, git
 # ---------------------------------------------------------------------------
 
-# Mode flags: "high fast thinking style X agent Y vim NORMAL" (default style hidden).
+# Mode flags: "high fast style X agent Y vim NORMAL" (default style hidden).
 function Get-ModeSegment($Payload) {
     $parts = [System.Collections.Generic.List[string]]::new()
     $effort = Get-SafeText (Get-Field $Payload 'effort.level')
@@ -655,7 +840,6 @@ function Get-ModeSegment($Payload) {
     $vim = Get-SafeText (Get-Field $Payload 'vim.mode')
     if ($effort) { $parts.Add($effort) }
     if ((Get-Field $Payload 'fast_mode') -eq $true) { $parts.Add('fast') }
-    if ((Get-Field $Payload 'thinking.enabled') -eq $true) { $parts.Add('thinking') }
     $style = Get-SafeText (Get-Field $Payload 'output_style.name')
     if ($style -and $style -ne 'default') { $parts.Add("style $style") }
     if ($agent) { $parts.Add("agent $agent") }

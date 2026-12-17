@@ -1,14 +1,14 @@
 # Claude Code Status Line
 
-Version **1.0.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows. It renders Claude Code's status JSON as up to five ANSI-colored lines with model, context usage, token counts, session cost and duration, workspace, Git state, and available rate limits.
+Version **1.1.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows. It renders Claude Code's status JSON as up to five ANSI-colored lines with plan and model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
 
 ## Display
 
 ```text
-Pro Opus 5.5 high thinking ▉▉▉▉▉▉▉▉▉▉ 26% 1M | prompt i 2 o 1.5K cache w 2.3K cache r 101.6K | session i 88 o 18.8K cache w 177.4K cache r 2.6M | API 2m session 7h 17m
+Pro Opus 5.5 high ▒▒▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M) | session i 346 o 119.8K cache w 443.3K cache r 20.1M | API 4m session 7h 20m | cost $2.03
 D:\work\my-project | Refactor status output | +12 -3
 owner/repo | ● synced | main
-5h 24% ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h1m 15:10 | 7d 82% ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 1d17h ahead ↻ 3d0h 2026-12-20 11:09 | cost $0.97 | v2.1.351
+5h 24% ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h1m 15:10 | 7d 82% ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 1d17h ahead ↻ 3d0h 2026-12-20 11:09
 ```
 
 Segments disappear when their source data is not present. Rate-limit values appear only when Claude Code provides them for the current account or gateway. The only network access is an optional background `git fetch` (see `$GitFetchRefreshSeconds`); everything else is read locally.
@@ -40,62 +40,103 @@ The script reads Claude Code's JSON payload from stdin and writes the status lin
 Edit the layout arrays at the top of `statusline.ps1`. Remove, reorder, or move segment names between lines:
 
 ```powershell
-$Line1Layout = @('model', 'mode', 'context_bar', 'last_call_tokens', 'tokens', 'duration')
+$Line1Layout = @('model', 'mode', 'context_bar', 'tokens', 'duration', 'cost')
 $Line2Layout = @('path', 'added_dirs', 'session_name', 'lines_changed')
 $Line3Layout = @('repo_name', 'git_sync', 'git_detail')
-$Line4Layout = @('rate_limits', 'cost', 'version')
+$Line4Layout = @('rate_limits')   # add 'version' to show the Claude Code version
 ```
 
 Other settings at the top of `statusline.ps1`:
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `$DurationFallbackMode` | `'show-available'` | `'require-both'` hides the Time segment unless both API and session durations exist |
+| `$ShowSectionLabels` | `$false` | `$true` adds `Tokens:`, `Time:` and `Usage:` labels |
+| `$DurationFallbackMode` | `'show-available'` | `'require-both'` hides the time segment unless both API and session durations exist |
 | `$DebugLog` | `$false` | `$true` appends the raw stdin JSON to `statusline.stdin.log` next to the script |
 | `$GitFetchRefreshSeconds` | `300` | Starts a hidden `git fetch` in the background at most this often, so ahead/behind stays current. `0` disables it. |
 | `$GitFetchLockTimeoutSeconds` | `600` | Age after which a stuck fetch lock is ignored |
 | `$SegmentFallbackMaxLength` | `50` | Max length for session, repo, path and branch text when the terminal width cannot be read |
+| `$AutoCompactBufferTokens` | `33000` | Tokens before the end of the auto-compact window where compaction triggers (the "Autocompact buffer" in `/context`); marked dark red on the context bar. `0` hides the marker. |
 
 Session names, repo names, paths and git branch names are shortened to 40% of the terminal width (minimum 20) with an ellipsis.
 
-Available segments:
+## Segments
 
 | Segment | Displays |
 | --- | --- |
-| `model` | Subscription plan in light grey (`Pro`, `Max`; read from `subscriptionType` in `~/.claude/.credentials.json`, nothing else in that file is used) followed by the model display name, falling back to its ID |
-| `context_bar` | Ten-cell bar, used percentage, context window size, and a yellow `200K+` marker once the session passes 200K tokens. The percentage is Claude Code's own `used_percentage`, which is measured against a smaller effective limit than the full window, so it can be higher than tokens / window size. |
-| `last_call_tokens` | Latest call's input, output, cache-creation, and cache-read token counts (zero values hidden). While a response is streaming, output can briefly show a partial count. |
-| `tokens` | Cumulative session input, output, cache-write and cache-read tokens, summed from the session transcript (`transcript_path`). Claude Code's `total_input_tokens`/`total_output_tokens` only hold the last call's values, so they are not used. The transcript is read incrementally, with the offset and running totals kept in `%LOCALAPPDATA%\claude-status-line\session-tokens`; the first refresh of a long session takes a few seconds. Subagent calls are not counted. |
-| `duration` | API wait time and total session duration |
+| `model` | Subscription plan in light grey (`Pro`, `Max`) followed by the model display name in cyan, falling back to the model ID |
+| `mode` | Reasoning effort, fast mode, non-default output style, agent name, and Vim mode when available |
+| `context_bar` | Context usage bar, percentage and window size; see [Context bar](#context-bar) |
+| `tokens` | Session token totals: `session i … o … cache w … cache r …`; see [Session tokens](#session-tokens) |
+| `last_call_tokens` | Not in the default layout. The latest call's input, output, cache-write and cache-read tokens (zero values hidden). While a response streams, output can briefly show a partial count. |
+| `duration` | API wait time, always shown (`-` without data, `<1m`, `1m`, `11m`, `1h34m`), and wall-clock session time from 30 seconds (`7h 20m`) |
+| `cost` | Estimated session cost in USD, as reported by Claude Code |
 | `path` | Current workspace directory |
+| `added_dirs` | Count of directories added with `/add-dir` (`+2 dirs`), hidden when none |
 | `session_name` | Custom or generated session title, when available |
 | `lines_changed` | Session lines added and removed |
-| `repo_name` | Repository owner/name from Claude Code's payload, or GitHub origin |
-| `git_sync` | Local upstream sync and working-tree state |
+| `repo_name` | Repository owner/name from Claude Code's payload, or from a GitHub `origin` remote |
+| `git_sync` | Upstream sync state: `● synced`, `○ synced dirty`, `○ ahead 2`, `○ behind 1`, `○ diverged 1/3`, `○ no upstream` |
 | `git_detail` | Branch and staged, unstaged, untracked, or conflicted file counts |
-| `cost` | Estimated session cost in USD |
-| `version` | Claude Code version, dim (for example `v2.1.345`) |
-| `added_dirs` | Count of directories added with `/add-dir` (`+2 dirs`), hidden when none |
-| `rate_limits` | Five-hour and seven-day usage as colored percentages (green, yellow from 75%, red from 90%), each followed by a pace calendar modeled on the Copilot status line: time slots (5h: 20 x 15 min, 7d: 42 x 4 hours) (light grey past, `◆` now, dark grey future), green slots behind `◆` when usage trails an even pace, red slots after `◆` when it runs ahead, and the gap as time (`21m behind`, `1d17h ahead`, `on pace`, or `limit reached`). Then the reset countdown (`↻ 4h1m`) and local reset time (5h: `15:10`, 7d: `2026-12-20 11:09`). Spend-limit usage is shown as a 10-cell bar with its reset countdown. |
-| `mode` | Reasoning effort, fast mode, extended thinking, non-default output style, agent name, and/or Vim mode when available |
+| `rate_limits` | 5-hour and 7-day usage with a pace calendar and reset time; see [Rate limits](#rate-limits) |
+| `version` | Not in the default layout. Claude Code version, dim (`v2.1.351`) |
 
-`$ShowSectionLabels` (default `$false`) shows or hides the `Tokens:`, `Time:` and `Usage:` labels.
+### Context bar
+
+```text
+▒▒▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M)
+```
+
+- **Percentage and window.** The bar and percentage use Claude Code's `used_percentage`, which is measured against the *auto-compact window*, not the model's full window. So the window size follows the percentage in light grey (`of 400K`), and the model's full window follows in dark grey (`(1M)`). When the two are the same, only one size is shown (`50% of 200K`).
+- **Bar.** Twenty cells, colored green, then yellow from 75% and red from 90%.
+- **Overhead (hatched `▒`).** The first filled cells are the fixed overhead: system prompt, tools, MCP tools and instructions, and skills. The status line payload has no breakdown, so the overhead is estimated as the prompt size of the session's first API call in the transcript, which carries little besides that overhead.
+- **Auto-compact buffer (dark red).** Compaction triggers `$AutoCompactBufferTokens` (default 33K, the "Autocompact buffer" in `/context`) before the end of the window. Empty cells in that zone are dark red, so compaction happens where the red cells start.
+- **Where the window comes from**, in Claude Code's own order: the `CLAUDE_CODE_AUTO_COMPACT_WINDOW` environment variable; else `modelSettings.<model id>.autoCompactWindow` (saved by `/autocompact`) or `autoCompactWindow` in managed, project-local, project or user settings; else it is inferred from `total_input_tokens / used_percentage` (from 5% up, rounded to 50K). Models with a native 1M window default to a 400K window. A one-launch `claude --autocompact` is not visible to the script.
+
+### Session tokens
+
+- Summed from the session transcript (`transcript_path`) plus every subagent transcript next to it (`<session>/subagents/agent-*.jsonl`), whatever model they ran on. Claude Code's `total_input_tokens`/`total_output_tokens` hold only the last call's values, so they are not used.
+- One API response is written as several transcript lines sharing a message ID; it is counted once.
+- Background helper calls that Claude Code writes to no transcript (such as session title generation) are not counted.
+- Transcripts are read incrementally: the byte offset and running totals are kept in `%LOCALAPPDATA%\claude-status-line\session-tokens`, so only new lines are parsed on each refresh. The first refresh of a long session takes a few seconds.
+- Colors: plain below 10K, bright yellow from 10K, yellow from 100K, bright red from 1M, red from 10M.
+
+### Rate limits
+
+```text
+5h 24% ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h1m 15:10
+```
+
+- **Percentage**, colored green, yellow from 75% and red from 90%.
+- **Pace calendar**, modeled on the Copilot status line: the window as time slots (5h: 20 x 15 min, 7d: 42 x 4 hours). Light grey slots are past, `◆` is now, dark grey slots are future. Green slots before `◆` mean usage trails an even pace; red slots after `◆` mean it runs ahead. The gap is shown as time: `21m behind`, `1d17h ahead`, `on pace`, or `limit reached`.
+- **Reset**: countdown (`↻ 4h1m`) and local reset time (5h: `15:10`, 7d: `2026-12-20 11:09`).
+- A spend limit, when present, is shown as a 10-cell usage bar with its reset countdown.
 
 ## Data and behavior
 
-Claude Code sends a JSON status payload to standard input. This version reads `model`, `workspace`, `cwd`, `session_name`, `transcript_path`, `context_window`, `cost`, `rate_limits`, `effort`, `fast_mode`, `thinking`, `output_style`, `exceeds_200k_tokens`, `version`, `agent`, and `vim`. Optional or null fields are omitted from the output. Token and percentage formatting uses invariant numeric parsing; terminal control characters in displayed text are removed.
+Claude Code sends a JSON status payload to standard input. This version reads `model`, `workspace`, `cwd`, `session_name`, `transcript_path`, `context_window`, `cost`, `rate_limits`, `effort`, `fast_mode`, `output_style`, `version`, `agent`, and `vim`. Optional or null fields are omitted from the output. Numbers are parsed culture-invariantly; terminal control characters in displayed text are removed.
 
-Git segments use local `git status --porcelain=v2 --branch` data. When the branch has an upstream, a hidden `git fetch` runs in the background at most every `$GitFetchRefreshSeconds` so ahead/behind stays current; the status line never waits for it. The script does not change repository files or query Claude or GitHub services. ANSI colors mark model, context pressure, token counts, costs, and Git state.
+Files the script reads besides the payload:
+
+- Session and subagent transcripts, for token totals and the overhead estimate.
+- `~/.claude/.credentials.json`, only its `subscriptionType` field, for the plan name.
+- Claude Code settings files (managed, project-local, project, user), only `autoCompactWindow` and `modelSettings.<model id>.autoCompactWindow`.
+
+Files it writes, all under `%LOCALAPPDATA%\claude-status-line`: token totals per transcript (`session-tokens`) and git fetch markers (`git-fetch`). With `$DebugLog = $true` it also writes `statusline.stdin.log` next to the script.
+
+Git segments use local `git status --porcelain=v2 --branch` data. When the branch has an upstream, a hidden `git fetch` runs in the background at most every `$GitFetchRefreshSeconds` so ahead/behind stays current; the status line never waits for it. The script does not change repository files or query Claude or GitHub services.
 
 Claude Code supports multiple status-line output rows, ANSI colors, and a `padding` setting. See the [official status-line documentation](https://code.claude.com/docs/en/statusline) for the current payload schema and settings behavior.
 
 ## Test
 
-Run the focused smoke checks with:
+Run the smoke checks with:
 
 ```powershell
 pwsh -NoProfile -File .\tests\statusline-smoke.ps1
 ```
+
+The test runs the script with a sandboxed profile (no real credentials, settings or saved state) and checks the rendered lines, incremental token counting with a subagent transcript, the auto-compact window, and invalid input.
 
 ## License
 
