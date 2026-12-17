@@ -1,14 +1,25 @@
 # Claude Code Status Line for Windows / PowerShell 7+
 # Version: 1.0.0
+#
+# Claude Code pipes a JSON status payload to stdin on every refresh; this script
+# renders it as up to five ANSI-colored lines. Each line is a list of segment names
+# (see Resolve-Segment); segments with no data are skipped.
 
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
+
+# Segment layout, one array per output line. Empty lines are not printed.
 $Line1Layout = @('model', 'mode', 'context_bar', 'last_call_tokens', 'tokens', 'duration')
 $Line2Layout = @('path', 'added_dirs', 'session_name', 'lines_changed')
 $Line3Layout = @('repo_name', 'git_sync', 'git_detail')
 $Line4Layout = @('rate_limits', 'cost', 'version')
 $Line5Layout = @()
+
+# $true prefixes groups with "Tokens:", "Time:" and "Usage:".
 $ShowSectionLabels = $false
 
 # Duration segment: 'show-available' shows whichever of API/session exists;
@@ -16,7 +27,7 @@ $ShowSectionLabels = $false
 $DurationFallbackMode = 'show-available'
 
 # $true appends the raw stdin JSON to statusline.stdin.log next to this script.
-$DebugLog = $true
+$DebugLog = $false
 
 # Background `git fetch` for ahead/behind accuracy (0 disables it).
 $GitFetchRefreshSeconds = 300
@@ -26,17 +37,22 @@ $GitFetchLockTimeoutSeconds = 600
 # width (minimum 20). This is used when the width cannot be read.
 $SegmentFallbackMaxLength = 50
 
-$stdinLogPath = Join-Path $PSScriptRoot 'statusline.stdin.log'
-$script:Ellipsis = [string][char]0x2026
-$script:ResetIcon = [string][char]0x21BB
-$script:NowMarker = [string][char]0x25C6
-$script:PastSlot = "$([char]27)[38;5;248m"
+# ---------------------------------------------------------------------------
+# Constants: glyphs, encoding, colors
+# ---------------------------------------------------------------------------
 
+$stdinLogPath = Join-Path $PSScriptRoot 'statusline.stdin.log'
+$script:Ellipsis = [string][char]0x2026    # …
+$script:ResetIcon = [string][char]0x21BB   # ↻
+$script:NowMarker = [string][char]0x25C6   # ◆
+
+# Claude Code sends and expects UTF-8; without this, glyphs turn into '?'.
 $script:Utf8NoBom = [System.Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = $script:Utf8NoBom
 [Console]::OutputEncoding = $script:Utf8NoBom
 $OutputEncoding = $script:Utf8NoBom
 
+# ANSI SGR color sequences.
 $script:Esc = [char]27
 $script:Reset = "$($script:Esc)[0m"
 $script:Dim = "$($script:Esc)[90m"
@@ -47,8 +63,13 @@ $script:Red = "$($script:Esc)[31m"
 $script:BrightRed = "$($script:Esc)[91m"
 $script:BrightYellow = "$($script:Esc)[93m"
 $script:Cyan = "$($script:Esc)[36m"
-$script:Unused = "$($script:Esc)[38;5;236m"
+$script:PastSlot = "$($script:Esc)[38;5;248m"   # elapsed pace-calendar slots
+$script:Unused = "$($script:Esc)[38;5;236m"     # empty bar cells / future slots
 $script:Separator = " $($script:Dim)|$($script:Reset) "
+
+# ---------------------------------------------------------------------------
+# Text width helpers
+# ---------------------------------------------------------------------------
 
 # Returns the terminal width, or $null when no console is attached.
 function Get-WindowWidth {
@@ -81,7 +102,11 @@ function Write-StdinLog([string]$Raw) {
     } catch {}
 }
 
-# Git fetch state lives outside the repo, keyed by a hash of the workspace path.
+# ---------------------------------------------------------------------------
+# State files (git fetch markers, session token totals)
+# ---------------------------------------------------------------------------
+
+# State lives outside the repo, under %LOCALAPPDATA%\claude-status-line (or %TEMP%).
 function Get-StatuslineStateRoot() {
     $basePath = $env:LOCALAPPDATA
     if ([string]::IsNullOrWhiteSpace($basePath)) {
@@ -90,6 +115,7 @@ function Get-StatuslineStateRoot() {
     return Join-Path $basePath 'claude-status-line'
 }
 
+# Lowercase hex SHA-256 of a string; used to turn paths into state file names.
 function Get-Sha256Hex([string]$Text) {
     if ([string]::IsNullOrEmpty($Text)) { return $null }
     $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
@@ -97,6 +123,7 @@ function Get-Sha256Hex([string]$Text) {
     return ([System.BitConverter]::ToString($hashBytes)).Replace('-', '').ToLowerInvariant()
 }
 
+# Base path (without extension) of the fetch marker files for one workspace.
 function Get-GitFetchMarkerBasePath([string]$WorkspacePath) {
     if ([string]::IsNullOrWhiteSpace($WorkspacePath)) { return $null }
     $cacheKey = Get-Sha256Hex $WorkspacePath.ToLowerInvariant()
@@ -104,6 +131,7 @@ function Get-GitFetchMarkerBasePath([string]$WorkspacePath) {
     return Join-Path (Join-Path (Get-StatuslineStateRoot) 'git-fetch') $cacheKey
 }
 
+# Seconds since a file was last written, or $null if it does not exist.
 function Get-FileAgeSeconds([string]$Path) {
     if ([string]::IsNullOrWhiteSpace($Path)) { return $null }
     if (-not (Test-Path -LiteralPath $Path)) { return $null }
@@ -117,11 +145,13 @@ function Get-FileAgeSeconds([string]$Path) {
 
 # Starts `git fetch` in a hidden process when tracking refs are stale.
 # Rendering never waits for it; the next refresh picks up the new refs.
+# Marker files: .attempt (last start), .success (last good fetch), .lock (running).
 function Start-GitFetchRefreshInBackground([string]$WorkspacePath) {
     if ($script:GitFetchRefreshSeconds -le 0) { return }
     $markerBasePath = Get-GitFetchMarkerBasePath $WorkspacePath
     if ([string]::IsNullOrWhiteSpace($markerBasePath)) { return }
 
+    # Make sure the marker directory exists.
     $markerDirectory = Split-Path -Parent $markerBasePath
     try {
         if (-not (Test-Path -LiteralPath $markerDirectory)) {
@@ -135,12 +165,14 @@ function Start-GitFetchRefreshInBackground([string]$WorkspacePath) {
     $successPath = "$markerBasePath.success"
     $lockPath = "$markerBasePath.lock"
 
+    # A fetch is already running; a lock older than the timeout is treated as stale.
     $lockAgeSeconds = Get-FileAgeSeconds $lockPath
     if ($null -ne $lockAgeSeconds -and $lockAgeSeconds -lt $script:GitFetchLockTimeoutSeconds) { return }
     if ($null -ne $lockAgeSeconds) {
         try { Remove-Item -LiteralPath $lockPath -Force -ErrorAction Stop } catch {}
     }
 
+    # Throttle: skip if a fetch was attempted or succeeded within the refresh interval.
     $attemptAgeSeconds = Get-FileAgeSeconds $attemptPath
     $successAgeSeconds = Get-FileAgeSeconds $successPath
     $attemptIsFresh = ($null -ne $attemptAgeSeconds -and $attemptAgeSeconds -lt $script:GitFetchRefreshSeconds)
@@ -155,6 +187,7 @@ function Start-GitFetchRefreshInBackground([string]$WorkspacePath) {
         return
     }
 
+    # cmd.exe runs the fetch, touches .success on success, and always removes .lock.
     $escapedWorkspacePath = $WorkspacePath.Replace('"', '""')
     $escapedSuccessPath = $successPath.Replace('"', '""')
     $escapedLockPath = $lockPath.Replace('"', '""')
@@ -167,6 +200,12 @@ function Start-GitFetchRefreshInBackground([string]$WorkspacePath) {
     }
 }
 
+# ---------------------------------------------------------------------------
+# Payload access and formatting helpers
+# ---------------------------------------------------------------------------
+
+# Reads a dotted path ('cost.total_cost_usd') from hashtables or objects; $null if missing.
+# The leading comma keeps arrays from being unrolled on return.
 function Get-Field($Object, [string]$Path) {
     $current = $Object
     foreach ($part in $Path.Split('.')) {
@@ -183,6 +222,7 @@ function Get-Field($Object, [string]$Path) {
     return ,$current
 }
 
+# Culture-invariant number parsing; $null for missing, boolean, NaN or infinite values.
 function Get-Number($Value) {
     if ($null -eq $Value -or $Value -is [bool]) { return $null }
     $number = 0.0
@@ -196,6 +236,7 @@ function Get-Number($Value) {
     return $number
 }
 
+# Strips control characters (including stray ANSI escapes) and collapses whitespace.
 function Get-SafeText($Value) {
     if ($null -eq $Value) { return $null }
     $text = [string]$Value
@@ -205,6 +246,7 @@ function Get-SafeText($Value) {
     return $text
 }
 
+# 950, 4.5K, 2.6M
 function Format-CompactNumber($Value) {
     $number = Get-Number $Value
     if ($null -eq $number) { return $null }
@@ -217,6 +259,7 @@ function Format-CompactNumber($Value) {
     return ([math]::Round($number, 0, [MidpointRounding]::AwayFromZero)).ToString('0', [cultureinfo]::InvariantCulture)
 }
 
+# Token count color: plain < 10K, bright yellow 10K+, yellow 100K+, bright red 1M+, red 10M+.
 function Get-TokenColor($Value) {
     $number = Get-Number $Value
     if ($null -eq $number) { return $script:Reset }
@@ -227,12 +270,14 @@ function Get-TokenColor($Value) {
     return $script:Reset
 }
 
+# "<dim label> <colored compact number>", e.g. "cache r 2.6M".
 function Format-TokenValue([string]$Label, $Value) {
     $formatted = Format-CompactNumber $Value
     if ($null -eq $formatted) { return $null }
     return "$($script:Dim)$Label$($script:Reset) $(Get-TokenColor $Value)$formatted$($script:Reset)"
 }
 
+# Percentage color: green < 75, yellow 75+, red 90+.
 function Get-PercentColor($Value) {
     $number = Get-Number $Value
     if ($null -eq $number) { return $script:Dim }
@@ -241,6 +286,7 @@ function Get-PercentColor($Value) {
     return $script:Green
 }
 
+# Whole-number percentage clamped to 0-100, e.g. "24%".
 function Format-Percent($Value) {
     $number = Get-Number $Value
     if ($null -eq $number) { return $null }
@@ -248,15 +294,17 @@ function Format-Percent($Value) {
     return ([math]::Round($number, 0, [MidpointRounding]::AwayFromZero)).ToString('0', [cultureinfo]::InvariantCulture) + '%'
 }
 
-function Get-Bar($Value, [int]$Width = 10, [string]$Color = '') {
+# Usage bar: filled cells in the percentage color, the rest dark grey.
+function Get-Bar($Value, [int]$Width = 10) {
     $number = Get-Number $Value
     if ($null -eq $number) { return $null }
     $number = [math]::Max(0, [math]::Min(100, $number))
     $filled = [int][math]::Round($number * $Width / 100, 0, [MidpointRounding]::AwayFromZero)
-    $color = if ($Color) { $Color } else { Get-PercentColor $number }
+    $color = Get-PercentColor $number
     return "$color" + ('▉' * $filled) + "$($script:Reset)$($script:Unused)" + ('▉' * ($Width - $filled)) + "$($script:Reset)"
 }
 
+# Milliseconds as "54m" or "7h 17m"; $null under 30 seconds.
 function Format-Duration($Milliseconds) {
     $number = Get-Number $Milliseconds
     if ($null -eq $number -or $number -lt 30000) { return $null }
@@ -267,6 +315,7 @@ function Format-Duration($Milliseconds) {
     return "${minutes}m"
 }
 
+# Workspace directory: workspace.current_dir, then cwd, then the process location.
 function Get-WorkspacePath($Payload) {
     $path = Get-Field $Payload 'workspace.current_dir'
     if ([string]::IsNullOrWhiteSpace([string]$path)) { $path = Get-Field $Payload 'cwd' }
@@ -274,19 +323,26 @@ function Get-WorkspacePath($Payload) {
     return Get-SafeText $path
 }
 
+# ---------------------------------------------------------------------------
+# Segments: model, context, tokens, time, cost
+# ---------------------------------------------------------------------------
+
+# Context bar: "▉▉▉ 26% 1M [200K+]". The percentage is Claude Code's own
+# used_percentage; the size is context_window_size.
 function Get-ContextBar($Payload) {
     $percentage = Get-Field $Payload 'context_window.used_percentage'
     $displayPercentage = Format-Percent $percentage
     if ($null -eq $displayPercentage) { return $null }
-    $color = Get-PercentColor $percentage
     $bar = Get-Bar $percentage
     $size = Format-CompactNumber (Get-Field $Payload 'context_window.context_window_size')
     if ($size) { $size = " $size" }
     $warning = ''
     if ((Get-Field $Payload 'exceeds_200k_tokens') -eq $true) { $warning = " $($script:Yellow)200K+$($script:Reset)" }
-    return "$color$bar$($script:Reset) $displayPercentage$size$warning"
+    return "$bar $displayPercentage$size$warning"
 }
 
+# Latest API call: "prompt i 2 o 1.5K cache w 2.3K cache r 101.6K" (zero values hidden).
+# While a response is still streaming, output_tokens can briefly be a partial count.
 function Get-LastCallTokens($Payload) {
     $usage = Get-Field $Payload 'context_window.current_usage'
     if ($null -eq $usage) { return $null }
@@ -323,6 +379,7 @@ function Get-SessionTokenTotals($Payload) {
     $statePath = Join-Path $stateDirectory ((Get-Sha256Hex $path.ToLowerInvariant()) + '.json')
     $length = (Get-Item -LiteralPath $path).Length
 
+    # Load saved state; start over if it is missing, corrupt, or the file shrank (rewritten).
     $state = $null
     if (Test-Path -LiteralPath $statePath) {
         try { $state = Get-Content -Raw -LiteralPath $statePath | ConvertFrom-Json -AsHashtable } catch { $state = $null }
@@ -332,9 +389,13 @@ function Get-SessionTokenTotals($Payload) {
     }
     if ([long]$state.Offset -ge $length) { return $state }
 
+    # Recently counted message ids, kept across refreshes so a response split over
+    # two reads is still counted once.
     $recentIds = [System.Collections.Generic.List[string]]::new()
     foreach ($id in @($state.RecentIds)) { if ($id) { $recentIds.Add([string]$id) } }
 
+    # Read only the bytes appended since the saved offset. FileShare.ReadWrite lets
+    # Claude Code keep writing to the file meanwhile.
     $stream = [System.IO.FileStream]::new($path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
     try {
         [void]$stream.Seek([long]$state.Offset, [System.IO.SeekOrigin]::Begin)
@@ -350,11 +411,13 @@ function Get-SessionTokenTotals($Payload) {
     }
 
     # Only complete lines: a line still being written is picked up next refresh.
+    if ($read -le 0) { return $state }
     $lastNewline = [Array]::LastIndexOf($buffer, [byte]10, $read - 1)
-    if ($read -le 0 -or $lastNewline -lt 0) { return $state }
+    if ($lastNewline -lt 0) { return $state }
     $text = [System.Text.Encoding]::UTF8.GetString($buffer, 0, $lastNewline + 1)
 
     foreach ($line in $text.Split("`n")) {
+        # Cheap substring filter before the comparatively slow JSON parse.
         if ($line.IndexOf('"usage"') -lt 0 -or $line.IndexOf('"assistant"') -lt 0) { continue }
         $entry = $null
         try { $entry = ConvertFrom-Json -InputObject $line -AsHashtable -ErrorAction Stop } catch { continue }
@@ -365,6 +428,7 @@ function Get-SessionTokenTotals($Payload) {
         $usage = $message['usage']
         if ($usage -isnot [System.Collections.IDictionary]) { continue }
 
+        # Count each API response once (see the comment above the function).
         $id = [string]$message['id']
         if ($id) {
             if ($recentIds.Contains($id)) { continue }
@@ -383,6 +447,7 @@ function Get-SessionTokenTotals($Payload) {
         }
     }
 
+    # Save the new offset and totals; a failed save only means more re-reading next time.
     $state.Offset = [long]$state.Offset + $lastNewline + 1
     $state.RecentIds = $recentIds.ToArray()
     try {
@@ -394,19 +459,21 @@ function Get-SessionTokenTotals($Payload) {
     return $state
 }
 
+# Session totals: "session i 88 o 18.8K cache w 177.4K cache r 2.6M" (cache parts only when > 0).
 function Get-TokenSummary($Payload) {
     $totals = $null
     try { $totals = Get-SessionTokenTotals $Payload } catch { $totals = $null }
     if ($null -eq $totals) { return $null }
+    if (([long]$totals.Input + [long]$totals.Output + [long]$totals.CacheWrite + [long]$totals.CacheRead) -eq 0) { return $null }
     $parts = [System.Collections.Generic.List[string]]::new()
     $parts.Add((Format-TokenValue 'i' $totals.Input))
     $parts.Add((Format-TokenValue 'o' $totals.Output))
     if ([long]$totals.CacheWrite -gt 0) { $parts.Add((Format-TokenValue 'cache w' $totals.CacheWrite)) }
     if ([long]$totals.CacheRead -gt 0) { $parts.Add((Format-TokenValue 'cache r' $totals.CacheRead)) }
-    if (([long]$totals.Input + [long]$totals.Output + [long]$totals.CacheWrite + [long]$totals.CacheRead) -eq 0) { return $null }
     return "session $($parts -join ' ')"
 }
 
+# Time spent: "API 2m session 7h 17m" (API wait time and wall-clock session time).
 function Get-DurationSegment($Payload) {
     $api = Format-Duration (Get-Field $Payload 'cost.total_api_duration_ms')
     $session = Format-Duration (Get-Field $Payload 'cost.total_duration_ms')
@@ -418,6 +485,8 @@ function Get-DurationSegment($Payload) {
     return $parts -join ' '
 }
 
+# Subscription plan ("Pro", "Max") from Claude Code's local credentials file.
+# Only subscriptionType is read; no token or secret leaves this function.
 function Get-PlanName {
     try {
         $path = Join-Path $HOME '.claude/.credentials.json'
@@ -428,12 +497,17 @@ function Get-PlanName {
     } catch { return $null }
 }
 
+# Session cost: "cost $0.97".
 function Get-CostSegment($Payload) {
     $cost = Get-Number (Get-Field $Payload 'cost.total_cost_usd')
     if ($null -eq $cost) { return $null }
     $amount = '$' + $cost.ToString('0.00', [cultureinfo]::InvariantCulture)
     return "$($script:Grey)cost$($script:Reset) $($script:Yellow)$amount$($script:Reset)"
 }
+
+# ---------------------------------------------------------------------------
+# Segment: rate limits and pace calendar
+# ---------------------------------------------------------------------------
 
 # Seconds until a rate-limit window resets. Accepts Unix seconds or milliseconds,
 # an ISO 8601 string, or a DateTime (ConvertFrom-Json turns ISO strings into one).
@@ -447,6 +521,7 @@ function Get-ResetSecondsLeft($ResetsAt) {
     } else {
         $number = Get-Number $ResetsAt
         if ($null -ne $number) {
+            # Values this large are milliseconds.
             if ($number -gt 100000000000) { $number = $number / 1000 }
             $resetTime = [DateTimeOffset]::FromUnixTimeSeconds([long]$number)
         } else {
@@ -474,16 +549,17 @@ function Format-Countdown([double]$Seconds) {
 }
 
 # Pace calendar, modeled on the Copilot status line's monthly quota calendar.
-# The window is drawn as $Width slots (5h: 10 x 30 min, 7d: 21 x 8 hours):
+# The window is drawn as $Width slots (5h: 20 x 15 min, 7d: 42 x 4 hours):
 #   [light grey past ▉] [green behind-pace ▉] [◆ now] [red ahead-pace ▉] [dark grey future ▉]
 # Behind pace (used% < elapsed time%) is good: green slots extend back into the past.
 # Ahead of pace (used% > elapsed time%) is bad: red slots extend into the future.
 # The gap is shown as time, e.g. "21m behind": how far usage trails or leads an
 # even spend of the allowance over the window.
-function Get-PaceMeter($UsedPercentage, [double]$SecondsLeft, [double]$WindowSeconds, [int]$Width = 10) {
+function Get-PaceMeter($UsedPercentage, [double]$SecondsLeft, [double]$WindowSeconds, [int]$Width) {
     $used = Get-Number $UsedPercentage
-    if ($null -eq $used -or $WindowSeconds -le 0) { return $null }
+    if ($null -eq $used -or $WindowSeconds -le 0 -or $Width -le 0) { return $null }
 
+    # Where "now" falls in the window, as a slot index plus the fraction of that slot elapsed.
     $elapsedPct = [math]::Max(0.0, [math]::Min(100.0, ($WindowSeconds - $SecondsLeft) / $WindowSeconds * 100.0))
     $elapsedSlots = $elapsedPct / 100.0 * $Width
     $nowIndex = [int][math]::Min($Width - 1, [math]::Floor($elapsedSlots))
@@ -494,60 +570,69 @@ function Get-PaceMeter($UsedPercentage, [double]$SecondsLeft, [double]$WindowSec
     $past = $script:PastSlot
     $future = $script:Unused
     $rst = $script:Reset
-    $label = "$($script:Grey)pace$rst "
 
+    # Allowance used up: red marker, no gap.
     if ($used -ge 100) {
         $cal = "$past$($char * $nowIndex)$rst$($script:Red)$($script:NowMarker)$rst$future$($char * $futureCount)$rst"
-        return "$label$cal $($script:Red)limit reached$rst"
+        return "$cal $($script:Red)limit reached$rst"
     }
 
     $diff = $used - $elapsedPct                       # > 0 ahead (too fast), < 0 behind
     $deltaSlots = $Width * [math]::Abs($diff) / 100.0
     $deltaTime = Format-Countdown ($WindowSeconds * [math]::Abs($diff) / 100.0)
 
+    # Within half a percent of an even pace.
     if ([math]::Abs($diff) -lt 0.5 -or -not $deltaTime) {
         $cal = "$past$($char * $nowIndex)$($script:NowMarker)$rst$future$($char * $futureCount)$rst"
-        return "$label$cal on pace"
+        return "$cal on pace"
     }
 
+    # Ahead: the gap first fills the rest of the current slot, then spills into future slots.
     if ($diff -gt 0) {
         $spillover = $deltaSlots - (1.0 - $slotFrac)
         $count = [int][math]::Round($spillover, [MidpointRounding]::AwayFromZero)
         $redSlots = if ($count -gt 0) { [math]::Min($count, $futureCount) } else { 0 }
         $cal = "$past$($char * $nowIndex)$rst$($script:Red)$($script:NowMarker)$($char * $redSlots)$rst$future$($char * ($futureCount - $redSlots))$rst"
-        return "$label$cal $($script:Red)$deltaTime ahead$rst"
+        return "$cal $($script:Red)$deltaTime ahead$rst"
     }
 
+    # Behind: the gap first covers the elapsed part of the current slot, then past slots.
     $spillover = $deltaSlots - $slotFrac
     $count = [int][math]::Round($spillover, [MidpointRounding]::AwayFromZero)
     $greenSlots = if ($count -gt 0) { [math]::Min($count, $nowIndex) } else { 0 }
     $cal = "$past$($char * ($nowIndex - $greenSlots))$rst$($script:Green)$($char * $greenSlots)$($script:NowMarker)$rst$future$($char * $futureCount)$rst"
-    return "$label$cal $($script:Green)$deltaTime behind$rst"
+    return "$cal $($script:Green)$deltaTime behind$rst"
 }
 
+# Rate limits: "5h 24% <pace> 11m ahead ↻ 4h1m 15:10 | 7d ... | spend ▉▉▉ 40% ↻ 10d0h".
+# Windows with Seconds > 0 get a pace calendar instead of a usage bar.
 function Get-RateLimitSegment($Payload) {
     $parts = [System.Collections.Generic.List[string]]::new()
     foreach ($window in @(
-        @{ Path = 'rate_limits.five_hour'; Label = '5h'; Seconds = 18000; PaceSlots = 10 },     # 30 min per slot
-        @{ Path = 'rate_limits.seven_day'; Label = '7d'; Seconds = 604800; PaceSlots = 21; ShowResetTime = $true },    # 8 hours per slot
-        @{ Path = 'rate_limits.spend_limit'; Label = 'spend'; Seconds = 0; PaceSlots = 0 }
+        @{ Path = 'rate_limits.five_hour'; Label = '5h'; Seconds = 18000; PaceSlots = 20; ResetTimeFormat = 'HH:mm' },                 # 15 min per slot
+        @{ Path = 'rate_limits.seven_day'; Label = '7d'; Seconds = 604800; PaceSlots = 42; ResetTimeFormat = 'yyyy-MM-dd HH:mm' },     # 4 hours per slot
+        @{ Path = 'rate_limits.spend_limit'; Label = 'spend'; Seconds = 0 }
     )) {
         $limit = Get-Field $Payload $window.Path
         $percentage = Get-Field $limit 'used_percentage'
         $formatted = Format-Percent $percentage
         if ($null -eq $formatted) { continue }
         $color = Get-PercentColor $percentage
-        $text = "$($script:Grey)$($window.Label)$($script:Reset) $(Get-Bar $percentage) $color$formatted$($script:Reset)"
+        # 5h and 7d show only the percentage (the pace calendar is their bar); spend keeps its usage bar.
+        $bar = if ($window.Seconds -gt 0) { '' } else { "$(Get-Bar $percentage) " }
+        $text = "$($script:Grey)$($window.Label)$($script:Reset) $bar$color$formatted$($script:Reset)"
         $secondsLeft = Get-ResetSecondsLeft (Get-Field $limit 'resets_at')
         if ($null -ne $secondsLeft -and $secondsLeft -gt 0) {
-            $text += " $($script:Dim)$($script:ResetIcon) $(Format-Countdown $secondsLeft)$($script:Reset)"
-            if ($window.ShowResetTime) {
-                $resetLocal = [DateTimeOffset]::UtcNow.AddSeconds($secondsLeft).ToLocalTime()
-                $text += " $($script:Dim)$($resetLocal.ToString('yyyy-MM-dd HH:mm', [cultureinfo]::InvariantCulture))$($script:Reset)"
-            }
+            # Order: percentage, pace calendar + ahead/behind label, then reset info.
             if ($window.Seconds -gt 0 -and $secondsLeft -le $window.Seconds) {
                 $pace = Get-PaceMeter $percentage $secondsLeft $window.Seconds $window.PaceSlots
                 if ($pace) { $text += " $pace" }
+            }
+            $text += " $($script:Dim)$($script:ResetIcon) $(Format-Countdown $secondsLeft)$($script:Reset)"
+            # Local reset time, e.g. "15:10" or "2026-12-20 11:09".
+            if ($window.ResetTimeFormat) {
+                $resetLocal = [DateTimeOffset]::UtcNow.AddSeconds($secondsLeft).ToLocalTime()
+                $text += " $($script:Dim)$($resetLocal.ToString($window.ResetTimeFormat, [cultureinfo]::InvariantCulture))$($script:Reset)"
             }
         }
         $parts.Add($text)
@@ -558,6 +643,11 @@ function Get-RateLimitSegment($Payload) {
     return $joined
 }
 
+# ---------------------------------------------------------------------------
+# Segments: mode, lines changed, git
+# ---------------------------------------------------------------------------
+
+# Mode flags: "high fast thinking style X agent Y vim NORMAL" (default style hidden).
 function Get-ModeSegment($Payload) {
     $parts = [System.Collections.Generic.List[string]]::new()
     $effort = Get-SafeText (Get-Field $Payload 'effort.level')
@@ -574,6 +664,7 @@ function Get-ModeSegment($Payload) {
     return "$($script:Dim)$($parts -join ' ')$($script:Reset)"
 }
 
+# Lines changed this session: "+14 -7".
 function Get-LinesChanged($Payload) {
     $added = Get-Number (Get-Field $Payload 'cost.total_lines_added')
     $removed = Get-Number (Get-Field $Payload 'cost.total_lines_removed')
@@ -583,6 +674,7 @@ function Get-LinesChanged($Payload) {
     return "$($script:Green)+$([long]$added)$($script:Reset) $($script:BrightRed)-$([long]$removed)$($script:Reset)"
 }
 
+# "owner/name": from workspace.repo in the payload, else parsed from a GitHub origin URL.
 function Get-RepoName($Payload, [string]$WorkspacePath) {
     $owner = Get-SafeText (Get-Field $Payload 'workspace.repo.owner')
     $name = Get-SafeText (Get-Field $Payload 'workspace.repo.name')
@@ -592,6 +684,7 @@ function Get-RepoName($Payload, [string]$WorkspacePath) {
     try { $remote = (& git -C $WorkspacePath remote get-url origin 2>$null | Select-Object -First 1) } catch { return $null }
     if ($LASTEXITCODE -ne 0 -or -not $remote) { return $null }
     $remote = [string]$remote
+    # Matches https://, ssh:// and scp-style (git@host:owner/name.git) remotes.
     if ($remote -match '^(?:https?://|ssh://)?(?:[^@/]+@)?(?<host>[^/:]+)[:/](?<path>.+?)(?:\.git)?$') {
         $repoPath = $Matches.path.Trim('/')
         if ($Matches.host -match '^(?i:github\.com)$' -and $repoPath -match '^(?<owner>.+)/(?<name>[^/]+)$') {
@@ -601,6 +694,8 @@ function Get-RepoName($Payload, [string]$WorkspacePath) {
     return $null
 }
 
+# One `git status --porcelain=v2 --branch` call, parsed into branch, upstream,
+# ahead/behind and staged/unstaged/untracked/conflict counts.
 function Get-GitSnapshot([string]$WorkspacePath) {
     if (-not $WorkspacePath -or -not (Get-Command git -ErrorAction SilentlyContinue)) { return $null }
     $lines = @()
@@ -618,6 +713,7 @@ function Get-GitSnapshot([string]$WorkspacePath) {
         Conflicts = 0
     }
     foreach ($line in $lines) {
+        # Header lines: "# branch.head", "# branch.upstream", "# branch.ab +A -B".
         if ($line -match '^# branch\.head (.+)$') {
             if ($Matches[1] -ne '(detached)') { $snapshot.Branch = Get-SafeText $Matches[1] }
             continue
@@ -628,6 +724,7 @@ function Get-GitSnapshot([string]$WorkspacePath) {
             $snapshot.Behind = [int]$Matches[2]
             continue
         }
+        # Entry lines: "?" untracked; "1"/"2"/"u" with an XY status (index, worktree).
         if ($line -match '^\? ') { $snapshot.Untracked++; continue }
         if ($line -match '^(?:1|2|u) \S+ (?<xy>\S+)') {
             $xy = $Matches.xy
@@ -641,6 +738,7 @@ function Get-GitSnapshot([string]$WorkspacePath) {
     return [pscustomobject]$snapshot
 }
 
+# Sync state against upstream: "● synced", "○ ahead 2", "○ diverged 1/3", "○ no upstream"...
 function Get-GitSync($Snapshot) {
     if ($null -eq $Snapshot) { return $null }
     $dirty = ($Snapshot.Staged + $Snapshot.Unstaged + $Snapshot.Untracked + $Snapshot.Conflicts) -gt 0
@@ -661,6 +759,7 @@ function Get-GitSync($Snapshot) {
     return "$indicator $state"
 }
 
+# Branch and working-tree counts: "main +1 staged ~2 unstaged ?3 untracked".
 function Get-GitDetail($Snapshot) {
     if ($null -eq $Snapshot) { return $null }
     $parts = [System.Collections.Generic.List[string]]::new()
@@ -673,15 +772,21 @@ function Get-GitDetail($Snapshot) {
     return $parts -join ' '
 }
 
+# ---------------------------------------------------------------------------
+# Line assembly
+# ---------------------------------------------------------------------------
+
+# Maps a layout segment name to its rendered text, or $null when there is nothing to show.
 function Resolve-Segment([string]$Name, $Payload, $GitSnapshot, [string]$WorkspacePath) {
     switch ($Name) {
         'model' {
+            # "<plan> <model>", plan in light grey, model in cyan.
             $model = Get-SafeText (Get-Field $Payload 'model.display_name')
             if (-not $model) { $model = Get-SafeText (Get-Field $Payload 'model.id') }
             if ($model) {
                 $plan = Get-PlanName
                 $prefix = ''
-                if ($plan) { $prefix = "$($script:Esc)[97m$plan$($script:Reset) " }
+                if ($plan) { $prefix = "$($script:Grey)$plan$($script:Reset) " }
                 return "$prefix$($script:Cyan)$model$($script:Reset)"
             }
         }
@@ -709,6 +814,7 @@ function Resolve-Segment([string]$Name, $Payload, $GitSnapshot, [string]$Workspa
             if ($version) { return "$($script:Dim)v$version$($script:Reset)" }
         }
         'added_dirs' {
+            # "+2 dirs" for extra directories added with /add-dir.
             $rawDirs = Get-Field $Payload 'workspace.added_dirs'
             $dirs = @(foreach ($dir in @($rawDirs)) { if (-not [string]::IsNullOrWhiteSpace([string]$dir)) { $dir } })
             if ($dirs.Count -gt 0) {
@@ -720,6 +826,8 @@ function Resolve-Segment([string]$Name, $Payload, $GitSnapshot, [string]$Workspa
     return $null
 }
 
+# Joins segments with " | ", except model, mode and context bar, which are joined
+# with a plain space so they read as one unit ("Pro Opus 5.5 medium ▉▉▉ 26%").
 function Join-StatusSegments([string[]]$Segments, [string[]]$Names) {
     $result = [System.Text.StringBuilder]::new()
     for ($index = 0; $index -lt $Segments.Count; $index++) {
@@ -735,6 +843,8 @@ function Join-StatusSegments([string[]]$Segments, [string[]]$Names) {
     return $result.ToString()
 }
 
+# Renders one line: resolves each segment (a failing segment is skipped, never fatal),
+# adds the optional section labels, and joins the results.
 function Build-StatusLine([object[]]$Layout, $Payload, $GitSnapshot, [string]$WorkspacePath) {
     $segments = [System.Collections.Generic.List[string]]::new()
     $names = [System.Collections.Generic.List[string]]::new()
@@ -743,6 +853,7 @@ function Build-StatusLine([object[]]$Layout, $Payload, $GitSnapshot, [string]$Wo
         $value = $null
         try { $value = Resolve-Segment $name $Payload $GitSnapshot $WorkspacePath } catch { $value = $null }
         if ([string]::IsNullOrWhiteSpace([string]$value)) { continue }
+        # "Tokens:" goes before the first token segment only.
         if ($name -in @('last_call_tokens', 'tokens') -and -not $tokenLabelAdded) {
             if ($script:ShowSectionLabels) { $value = "$($script:Grey)Tokens:$($script:Reset) $value" }
             $tokenLabelAdded = $true
@@ -755,6 +866,11 @@ function Build-StatusLine([object[]]$Layout, $Payload, $GitSnapshot, [string]$Wo
     return Join-StatusSegments $segments.ToArray() $names.ToArray()
 }
 
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+
+# Read and parse the payload; on bad or missing input, render what is possible without it.
 $payload = $null
 try {
     if ([Console]::IsInputRedirected) {
@@ -768,6 +884,7 @@ try {
     $payload = $null
 }
 
+# Run git only if a git segment is in the layout; refresh remote refs in the background.
 $workspacePath = Get-WorkspacePath $payload
 $layoutNames = @($Line1Layout + $Line2Layout + $Line3Layout + $Line4Layout + $Line5Layout)
 $gitSnapshot = $null
@@ -778,6 +895,7 @@ if ($layoutNames | Where-Object { $_ -in @('repo_name', 'git_sync', 'git_detail'
     }
 }
 
+# Print each non-empty line.
 foreach ($layout in @($Line1Layout, $Line2Layout, $Line3Layout, $Line4Layout, $Line5Layout)) {
     $line = Build-StatusLine $layout $payload $gitSnapshot $workspacePath
     if (-not [string]::IsNullOrWhiteSpace($line)) { [Console]::Out.WriteLine($line) }
