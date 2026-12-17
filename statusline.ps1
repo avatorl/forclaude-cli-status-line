@@ -1,5 +1,5 @@
 # Claude Code Status Line for Windows / PowerShell 7+
-# Version: 1.2.0
+# Version: 1.3.0
 #
 # Claude Code pipes a JSON status payload to stdin on every refresh; this script
 # renders it as up to five ANSI-colored lines. Each line is a list of segment names
@@ -41,6 +41,14 @@ $GitFetchLockTimeoutSeconds = 600
 # $SegmentFallbackMaxLength caps those names when no width is available.
 $SegmentFallbackMaxLength = 50
 $SegmentMinLength = 12
+
+# 7d pace: a gap up to this many percentage points either way is shown as "on pace"
+# (one point of the 7-day window is about 1h 41m, so 5 points = 8.4 hours). From
+# $SevenDayHighUsagePercent used, the tighter $SevenDayHighUsageOnPacePoints applies,
+# so being ahead shows up while little allowance is left.
+$SevenDayOnPacePoints = 5
+$SevenDayHighUsagePercent = 95
+$SevenDayHighUsageOnPacePoints = 1
 
 # Auto-compact buffer: compaction triggers this many tokens before the end of the
 # auto-compact window ("Autocompact buffer" in /context). Marked dark red at the
@@ -358,11 +366,13 @@ function Get-TokenColor($Value) {
     return $script:Reset
 }
 
-# "<dim label> <colored compact number>", e.g. "cache r 2.6M".
-function Format-TokenValue([string]$Label, $Value) {
+# "<dim label> <compact number>", e.g. "o 18.8K". The number is colored by size
+# (Get-TokenColor), or light grey with -Plain (cache values, which are not a warning sign).
+function Format-TokenValue([string]$Label, $Value, [switch]$Plain) {
     $formatted = Format-CompactNumber $Value
     if ($null -eq $formatted) { return $null }
-    return "$($script:Dim)$Label$($script:Reset) $(Get-TokenColor $Value)$formatted$($script:Reset)"
+    $color = if ($Plain) { $script:Grey } else { Get-TokenColor $Value }
+    return "$($script:Dim)$Label$($script:Reset) $color$formatted$($script:Reset)"
 }
 
 # Percentage color: green < 75, yellow 75+, red 90+.
@@ -750,8 +760,8 @@ function Get-TokenSummary($Payload) {
     $parts = [System.Collections.Generic.List[string]]::new()
     $parts.Add((Format-TokenValue 'i' $totals.Input))
     $parts.Add((Format-TokenValue 'o' $totals.Output))
-    if ([long]$totals.CacheWrite -gt 0) { $parts.Add((Format-TokenValue 'cache w' $totals.CacheWrite)) }
-    if ([long]$totals.CacheRead -gt 0) { $parts.Add((Format-TokenValue 'cache r' $totals.CacheRead)) }
+    if ([long]$totals.CacheWrite -gt 0) { $parts.Add((Format-TokenValue 'cache w' $totals.CacheWrite -Plain)) }
+    if ([long]$totals.CacheRead -gt 0) { $parts.Add((Format-TokenValue 'cache r' $totals.CacheRead -Plain)) }
     return "$($script:Grey)session$($script:Reset) $($parts -join ' ')"
 }
 
@@ -771,11 +781,45 @@ function Get-DurationSegment($Payload) {
 
 # Subscription plan ("Pro", "Max") from Claude Code's local credentials file.
 # Only subscriptionType is read; no token or secret leaves this function.
-# Cached: Build-StatusLine may render the line several times while fitting it.
-function Get-PlanName {
+# Read once per session: the result (possibly empty) is saved in
+# %LOCALAPPDATA%\claude-status-line\plan\<hash of session id>.txt, and later refreshes
+# of the same session read that file instead of the credentials file. Without a
+# session id it is read on every refresh. Also cached per run, since Build-StatusLine
+# may render the line several times while fitting it.
+function Get-PlanName($Payload) {
     if ($script:PlanNameResolved) { return $script:PlanNameCache }
-    $script:PlanNameCache = Find-PlanName
     $script:PlanNameResolved = $true
+
+    $sessionKey = [string](Get-Field $Payload 'session_id')
+    if ([string]::IsNullOrWhiteSpace($sessionKey)) { $sessionKey = [string](Get-Field $Payload 'transcript_path') }
+    if ([string]::IsNullOrWhiteSpace($sessionKey)) {
+        $script:PlanNameCache = Find-PlanName
+        return $script:PlanNameCache
+    }
+
+    $planDirectory = Join-Path (Get-StatuslineStateRoot) 'plan'
+    $planPath = Join-Path $planDirectory ((Get-Sha256Hex $sessionKey.ToLowerInvariant()) + '.txt')
+    if (Test-Path -LiteralPath $planPath -PathType Leaf) {
+        try {
+            $saved = Get-SafeText (Get-Content -Raw -LiteralPath $planPath)
+            $script:PlanNameCache = if ($saved) { $saved } else { $null }
+            return $script:PlanNameCache
+        } catch {}
+    }
+
+    # First refresh of this session: read the credentials file and save the result.
+    $script:PlanNameCache = Find-PlanName
+    try {
+        if (-not (Test-Path -LiteralPath $planDirectory)) {
+            New-Item -ItemType Directory -Path $planDirectory -Force | Out-Null
+        }
+        Set-Content -LiteralPath $planPath -Value ([string]$script:PlanNameCache) -Encoding utf8 -NoNewline
+        # Remove plan files saved more than 30 days ago (a session that old just reads the credentials again).
+        $cutoff = (Get-Date).AddDays(-30)
+        Get-ChildItem -LiteralPath $planDirectory -Filter '*.txt' -File |
+            Where-Object { $_.LastWriteTime -lt $cutoff } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    } catch {}
     return $script:PlanNameCache
 }
 
@@ -795,7 +839,7 @@ function Get-CostSegment($Payload) {
     $cost = Get-Number (Get-Field $Payload 'cost.total_cost_usd')
     if ($null -eq $cost) { return $null }
     $amount = '$' + $cost.ToString('0.00', [cultureinfo]::InvariantCulture)
-    return "$($script:Dim)cost$($script:Reset) $($script:Yellow)$amount$($script:Reset)"
+    return "$($script:Dim)cost$($script:Reset) $($script:Grey)$amount$($script:Reset)"
 }
 
 # ---------------------------------------------------------------------------
@@ -829,16 +873,26 @@ function Get-ResetSecondsLeft($ResetsAt) {
     return ($resetTime - [DateTimeOffset]::UtcNow).TotalSeconds
 }
 
-# 37m, 4h23m, 6d20h
+# Reset countdowns and ahead/behind gaps: 37m, 4h 23m, 6d 20h.
 function Format-Countdown([double]$Seconds) {
     if ($Seconds -le 0) { return $null }
     $minutes = [long][math]::Ceiling($Seconds / 60)
     $days = [long][math]::Floor($minutes / 1440)
     $hours = [long][math]::Floor(($minutes % 1440) / 60)
     $mins = $minutes % 60
-    if ($days -gt 0) { return "${days}d${hours}h" }
-    if ($hours -gt 0) { return "${hours}h${mins}m" }
+    if ($days -gt 0) { return "${days}d ${hours}h" }
+    if ($hours -gt 0) { return "${hours}h ${mins}m" }
     return "${mins}m"
+}
+
+# Approximate whole hours (normal rounding): 1h 29m -> "~1h", 1h 38m -> "~2h",
+# 41h -> "~1d 17h"; $null under 30 minutes.
+function Format-ApproxHours([double]$Seconds) {
+    $hours = [long][math]::Round($Seconds / 3600, 0, [MidpointRounding]::AwayFromZero)
+    if ($hours -le 0) { return $null }
+    $days = [long][math]::Floor($hours / 24)
+    if ($days -gt 0) { return "~${days}d $($hours % 24)h" }
+    return "~${hours}h"
 }
 
 # Pace calendar, modeled on the Copilot status line's monthly quota calendar.
@@ -847,8 +901,11 @@ function Format-Countdown([double]$Seconds) {
 # Behind pace (used% < elapsed time%) is good: green slots extend back into the past.
 # Ahead of pace (used% > elapsed time%) is bad: red slots extend into the future.
 # The gap is shown as time, e.g. "21m behind": how far usage trails or leads an
-# even spend of the allowance over the window.
-function Get-PaceMeter($UsedPercentage, [double]$SecondsLeft, [double]$WindowSeconds, [int]$Width) {
+# even spend of the allowance over the window. With -GapInHours (7d) it is rounded
+# to whole hours, "~2h ahead" or "~1d 17h behind"; under 30 minutes it is "on pace".
+# A gap up to $OnPacePoints percentage points either way is also "on pace"
+# (0: only under half a point).
+function Get-PaceMeter($UsedPercentage, [double]$SecondsLeft, [double]$WindowSeconds, [int]$Width, [switch]$GapInHours, [double]$OnPacePoints = 0) {
     $used = Get-Number $UsedPercentage
     if ($null -eq $used -or $WindowSeconds -le 0 -or $Width -le 0) { return $null }
 
@@ -872,10 +929,12 @@ function Get-PaceMeter($UsedPercentage, [double]$SecondsLeft, [double]$WindowSec
 
     $diff = $used - $elapsedPct                       # > 0 ahead (too fast), < 0 behind
     $deltaSlots = $Width * [math]::Abs($diff) / 100.0
-    $deltaTime = Format-Countdown ($WindowSeconds * [math]::Abs($diff) / 100.0)
+    $deltaSeconds = $WindowSeconds * [math]::Abs($diff) / 100.0
+    $deltaTime = if ($GapInHours) { Format-ApproxHours $deltaSeconds } else { Format-Countdown $deltaSeconds }
 
-    # Within half a percent of an even pace.
-    if ([math]::Abs($diff) -lt 0.5 -or -not $deltaTime) {
+    # On pace: within half a point, within the window's tolerance, or a gap too
+    # small to show (under a minute, or under 30 minutes with -GapInHours).
+    if ([math]::Abs($diff) -lt 0.5 -or [math]::Abs($diff) -le $OnPacePoints -or -not $deltaTime) {
         $cal = "$past$($char * $nowIndex)$($script:NowMarker)$rst$future$($char * $futureCount)$rst"
         return "$cal $($script:Grey)on pace$rst"
     }
@@ -897,13 +956,20 @@ function Get-PaceMeter($UsedPercentage, [double]$SecondsLeft, [double]$WindowSec
     return "$cal $($script:Green)$deltaTime behind$rst"
 }
 
-# Rate limits: "5h 24% <pace> 11m ahead ↻ 4h1m 15:10 | 7d ... | spend ▉▉▉ 40% ↻ 10d0h".
-# Windows with Seconds > 0 get a pace calendar instead of a usage bar.
+# Rate limits: "5h <pace> 11m ahead ↻ 4h 1m 15:10 | 7d <pace> on pace ↻ 6d 5h 2026-12-23 18:00 | spend ▉▉▉ 40% ↻ 10d 0h".
+# Windows with Seconds > 0 (5h, 7d) get a pace calendar instead of a usage bar and percentage.
+# Per window: PaceSlots (calendar cells), ResetTimeFormat (local reset time), GapInHours
+# (round the gap to hours), OnPacePoints / HighUsagePercent / HighUsageOnPacePoints
+# (on-pace tolerance, tightened from HighUsagePercent used).
 function Get-RateLimitSegment($Payload) {
     $parts = [System.Collections.Generic.List[string]]::new()
     foreach ($window in @(
-        @{ Path = 'rate_limits.five_hour'; Label = '5h'; Seconds = 18000; PaceSlots = 20; ResetTimeFormat = 'HH:mm' },                 # 15 min per slot
-        @{ Path = 'rate_limits.seven_day'; Label = '7d'; Seconds = 604800; PaceSlots = 42; ResetTimeFormat = 'yyyy-MM-dd HH:mm' },     # 4 hours per slot
+        # 5h: 20 slots of 15 minutes.
+        @{ Path = 'rate_limits.five_hour'; Label = '5h'; Seconds = 18000; PaceSlots = 20; ResetTimeFormat = 'HH:mm' },
+        # 7d: 42 slots of 4 hours.
+        @{ Path = 'rate_limits.seven_day'; Label = '7d'; Seconds = 604800; PaceSlots = 42; ResetTimeFormat = 'yyyy-MM-dd HH:mm'; GapInHours = $true
+           OnPacePoints = $script:SevenDayOnPacePoints; HighUsagePercent = $script:SevenDayHighUsagePercent; HighUsageOnPacePoints = $script:SevenDayHighUsageOnPacePoints },
+        # Spend limit: a usage bar, no calendar.
         @{ Path = 'rate_limits.spend_limit'; Label = 'spend'; Seconds = 0 }
     )) {
         $limit = Get-Field $Payload $window.Path
@@ -911,16 +977,27 @@ function Get-RateLimitSegment($Payload) {
         $formatted = Format-Percent $percentage
         if ($null -eq $formatted) { continue }
         $color = Get-PercentColor $percentage
-        # 5h and 7d show only the percentage (the pace calendar is their bar); spend keeps its usage bar.
-        $bar = if ($window.Seconds -gt 0) { '' } else { "$(Get-Bar $percentage) " }
-        $text = "$($script:Grey)$($window.Label)$($script:Reset) $bar$color$formatted$($script:Reset)"
+        $usage = "$color$formatted$($script:Reset)"
+        $text = "$($script:Grey)$($window.Label)$($script:Reset)"
         $secondsLeft = Get-ResetSecondsLeft (Get-Field $limit 'resets_at')
-        if ($null -ne $secondsLeft -and $secondsLeft -gt 0) {
-            # Order: percentage, pace calendar + ahead/behind label, then reset info.
-            if ($window.Seconds -gt 0 -and $secondsLeft -le $window.Seconds) {
-                $pace = Get-PaceMeter $percentage $secondsLeft $window.Seconds $window.PaceSlots
-                if ($pace) { $text += " $pace" }
+
+        # 5h and 7d: the pace calendar replaces the percentage. Without a calendar
+        # (no reset time yet) the percentage is shown instead. Spend: usage bar + percentage.
+        $pace = $null
+        if ($window.Seconds -gt 0 -and $null -ne $secondsLeft -and $secondsLeft -gt 0 -and $secondsLeft -le $window.Seconds) {
+            # Tighter tolerance at high usage, so running ahead shows while little allowance is left.
+            $onPacePoints = [double]$window.OnPacePoints
+            if ($window.HighUsagePercent -and (Get-Number $percentage) -ge $window.HighUsagePercent) {
+                $onPacePoints = [math]::Min($onPacePoints, [double]$window.HighUsageOnPacePoints)
             }
+            $pace = Get-PaceMeter $percentage $secondsLeft $window.Seconds $window.PaceSlots -GapInHours:([bool]$window.GapInHours) -OnPacePoints $onPacePoints
+        }
+        if ($pace) { $text += " $pace" }
+        elseif ($window.Seconds -gt 0) { $text += " $usage" }
+        else { $text += " $(Get-Bar $percentage) $usage" }
+
+        if ($null -ne $secondsLeft -and $secondsLeft -gt 0) {
+            # Reset info after the pace calendar and its ahead/behind label.
             $text += " $($script:Dim)$($script:ResetIcon) $(Format-Countdown $secondsLeft)$($script:Reset)"
             # Local reset time, e.g. "15:10" or "2026-12-20 11:09".
             if ($window.ResetTimeFormat) {
@@ -1085,7 +1162,7 @@ function Resolve-Segment([string]$Name, $Payload, $GitSnapshot, [string]$Workspa
             $model = Get-SafeText (Get-Field $Payload 'model.display_name')
             if (-not $model) { $model = Get-SafeText (Get-Field $Payload 'model.id') }
             if ($model) {
-                $plan = Get-PlanName
+                $plan = Get-PlanName $Payload
                 $prefix = ''
                 if ($plan) { $prefix = "$($script:Grey)$plan$($script:Reset) " }
                 return "$prefix$($script:Cyan)$model$($script:Reset)"

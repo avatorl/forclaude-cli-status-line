@@ -1,6 +1,6 @@
 # Claude Code Status Line
 
-Version **1.2.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows. It renders Claude Code's status JSON as up to five ANSI-colored lines with plan and model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
+Version **1.3.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows. It renders Claude Code's status JSON as up to five ANSI-colored lines with plan and model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
 
 ## Display
 
@@ -8,7 +8,7 @@ Version **1.2.0** is a dependency-free PowerShell 7+ status line for Claude Code
 Pro Opus 5.5 high ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M) | session i 346 o 119.8K cache w 443.3K cache r 20.1M | API 4m session 7h 20m | cost $2.03
 D:\work\my-project | Refactor status output | +12 -3
 owner/repo | ● synced | main
-5h 24% ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h1m 15:10 | 7d 82% ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 1d17h ahead ↻ 3d0h 2026-12-20 11:09
+5h ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h 1m 15:10 | 7d ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ ~1d 17h ahead ↻ 3d 0h 2026-12-20 11:09
 ```
 
 Segments disappear when their source data is not present. Rate-limit values appear only when Claude Code provides them for the current account or gateway. The only network access is an optional background `git fetch` (see `$GitFetchRefreshSeconds`); everything else is read locally.
@@ -57,6 +57,9 @@ Other settings at the top of `statusline.ps1`:
 | `$GitFetchLockTimeoutSeconds` | `600` | Age after which a stuck fetch lock is ignored |
 | `$SegmentFallbackMaxLength` | `50` | Max length for session, repo, path and branch text when the terminal width is unknown |
 | `$SegmentMinLength` | `12` | Shortest those names are cut to while fitting a line to the terminal |
+| `$SevenDayOnPacePoints` | `5` | A 7d pace gap up to this many percentage points either way (5 = 8.4 hours) is shown as `on pace` |
+| `$SevenDayHighUsagePercent` | `95` | From this 7d usage on, `$SevenDayHighUsageOnPacePoints` applies instead |
+| `$SevenDayHighUsageOnPacePoints` | `1` | Tighter 7d on-pace tolerance at high usage (1 point = 1h 41m) |
 | `$AutoCompactBufferTokens` | `33000` | Tokens before the end of the auto-compact window where compaction triggers (the "Autocompact buffer" in `/context`); marked dark red on the context bar. `0` hides the marker. |
 
 ### Fitting the terminal width
@@ -79,7 +82,7 @@ When no width is available (for example when you run the script by hand with pip
 | `tokens` | Session token totals: `session i … o … cache w … cache r …`; see [Session tokens](#session-tokens) |
 | `last_call_tokens` | Not in the default layout. The latest call's input, output, cache-write and cache-read tokens (zero values hidden). While a response streams, output can briefly show a partial count. |
 | `duration` | API wait time, always shown (`-` without data, `<1m`, `1m`, `11m`, `1h34m`), and wall-clock session time from 30 seconds (`7h 20m`) |
-| `cost` | Estimated session cost in USD, as reported by Claude Code (dark grey `cost` label, yellow amount) |
+| `cost` | Estimated session cost in USD, as reported by Claude Code (dark grey `cost` label, light grey amount) |
 | `path` | Current workspace directory |
 | `added_dirs` | Count of directories added with `/add-dir` (`+2 dirs`), hidden when none |
 | `session_name` | Custom or generated session title, when available |
@@ -108,26 +111,26 @@ When no width is available (for example when you run the script by hand with pip
 - One API response is written as several transcript lines sharing a message ID; it is counted once.
 - Background helper calls that Claude Code writes to no transcript (such as session title generation) are not counted.
 - Transcripts are read incrementally: the byte offset and running totals are kept in `%LOCALAPPDATA%\claude-status-line\session-tokens`, so only new lines are parsed on each refresh. The first refresh of a long session takes a few seconds.
-- Colors: plain below 10K, bright yellow from 10K, yellow from 100K, bright red from 1M, red from 10M.
+- Colors: input and output are plain below 10K, bright yellow from 10K, yellow from 100K, bright red from 1M, red from 10M. Cache write and cache read values are always light grey.
 
 ### Rate limits
 
 ```text
-5h 24% ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h1m 15:10
+5h ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h 1m 15:10
 ```
 
-- **Percentage**, colored green, yellow from 75% and red from 90%.
-- **Pace calendar**, modeled on the Copilot status line: the window as time slots (5h: 20 x 15 min, 7d: 42 x 4 hours). Light grey slots are past, `◆` is now, dark grey slots are future. Green slots before `◆` mean usage trails an even pace; red slots after `◆` mean it runs ahead. The gap is shown as time: `21m behind`, `1d17h ahead`, `on pace`, or `limit reached`.
-- **Reset**: countdown (`↻ 4h1m`) and local reset time (5h: `15:10`, 7d: `2026-12-20 11:09`).
+- **No percentage** for 5h and 7d: the pace calendar shows usage against time instead. The percentage appears only while there is no reset time to draw a calendar from. The spend limit keeps its percentage (green, yellow from 75%, red from 90%).
+- **Pace calendar**, modeled on the Copilot status line: the window as time slots (5h: 20 x 15 min, 7d: 42 x 4 hours). Light grey slots are past, `◆` is now, dark grey slots are future. Green slots before `◆` mean usage trails an even pace; red slots after `◆` mean it runs ahead. The gap is shown as time: `21m behind`, `1h 5m ahead`, `on pace`, or `limit reached`. For 7d it is rounded to whole hours (`~2h ahead`, `~1d 17h behind`), since one reported percentage point there is about 1h 41m. A 7d gap of up to 5 points (8.4 hours) either way is `on pace`, so a single percentage step does not flip the label. From 95% used the tolerance drops to 1 point (1h 41m), so running ahead shows while little allowance is left.
+- **Reset**: countdown (`↻ 4h 1m`) and local reset time (5h: `15:10`, 7d: `2026-12-20 11:09`).
 - A spend limit, when present, is shown as a 10-cell usage bar with its reset countdown.
 
 ### Colors
 
 Text uses one light grey and one dark grey, so labels look the same everywhere:
 
-- **Light grey** (`38;5;250`): `Pro`, `of 400K`, `session` before the token totals, `5h`, `7d`, `spend`, `on pace`, the workspace path. Context overhead cells and past pace slots use the same light grey.
+- **Light grey** (`38;5;250`): `Pro`, `of 400K`, `session` before the token totals, `5h`, `7d`, `spend`, `on pace`, the workspace path, cache write and read values, the cost amount. Context overhead cells and past pace slots use the same light grey.
 - **Dark grey** (`90`): effort and mode (`medium`, `fast`), `(1M)`, token labels (`i`, `o`, `cache w`, `cache r`), `API` and `session` in the time segment, `cost`, the session name, `○`, `+2 dirs`, reset countdowns and times, and the `|` separators.
-- **Values** keep their own colors: model and API time cyan, percentages green/yellow/red, token counts by size, cost yellow, lines added green and removed red. Plain values (small token counts, session time, repo, Git state and branch) use the terminal's default color.
+- **Values** keep their own colors: model and API time cyan, percentages green/yellow/red, input and output token counts by size, lines added green and removed red. Plain values (small token counts, session time, repo, Git state and branch) use the terminal's default color.
 
 ## Data and behavior
 
@@ -136,11 +139,11 @@ Claude Code sends a JSON status payload to standard input. This version reads `m
 Files the script reads besides the payload:
 
 - Session and subagent transcripts, for token totals and the overhead estimate.
-- `~/.claude/.credentials.json`, only its `subscriptionType` field, for the plan name.
+- `~/.claude/.credentials.json`, only its `subscriptionType` field, for the plan name. It is read once per session (the first refresh); later refreshes use the saved plan name.
 - Claude Code settings files (managed, project-local, project, user), only `autoCompactWindow`, `modelSettings.<model id>.autoCompactWindow` and `statusLine.padding`.
 - The `COLUMNS` environment variable, for the terminal width.
 
-Files it writes, all under `%LOCALAPPDATA%\claude-status-line`: token totals per transcript (`session-tokens`) and git fetch markers (`git-fetch`). With `$DebugLog = $true` it also writes `statusline.stdin.log` next to the script.
+Files it writes, all under `%LOCALAPPDATA%\claude-status-line`: token totals per transcript (`session-tokens`), the plan name per session (`plan`, removed 30 days after it was saved) and git fetch markers (`git-fetch`). With `$DebugLog = $true` it also writes `statusline.stdin.log` next to the script.
 
 Git segments use local `git status --porcelain=v2 --branch` data. When the branch has an upstream, a hidden `git fetch` runs in the background at most every `$GitFetchRefreshSeconds` so ahead/behind stays current; the status line never waits for it. The script does not change repository files or query Claude or GitHub services.
 
