@@ -1,6 +1,6 @@
 # Claude Code Status Line
 
-Version **1.4.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows, installable as a Claude Code plugin. It renders Claude Code's status JSON as up to five ANSI-colored lines with model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
+Version **1.4.1** is a dependency-free PowerShell 7+ status line for Claude Code on Windows, installable as a Claude Code plugin. It renders Claude Code's status JSON as up to five ANSI-colored lines with model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
 
 ## Display
 

@@ -10,6 +10,6 @@ Run this command with your shell tool, exactly as written, and do nothing else t
 pwsh -NoLogo -NoProfile -File "${CLAUDE_PLUGIN_ROOT}/install.ps1"
 ```
 
-If the path above still contains the literal text `${CLAUDE_PLUGIN_ROOT}`, use the `install.ps1` in the newest folder under `~/.claude/plugins/cache/*/status-line/` instead.
+If that `install.ps1` does not exist (the plugin folder path was not filled in), use the `install.ps1` in the newest folder under `~/.claude/plugins/cache/*/status-line/` instead.
 
 Then tell the user, in plain words, what the script printed: where the status line now runs from, the command it replaced (if any), and where the settings backup is. Mention that settings go in `~/.claude/claude-status-line.json` (see the plugin README) and that the status line appears on its next refresh.

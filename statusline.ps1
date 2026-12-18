@@ -1,5 +1,5 @@
 # Claude Code Status Line for Windows / PowerShell 7+
-# Version: 1.4.0
+# Version: 1.4.1
 #
 # Claude Code pipes a JSON status payload to stdin on every refresh; this script
 # renders it as up to five ANSI-colored lines. Each line is a list of segment names
