@@ -5,7 +5,7 @@ Version **1.3.0** is a dependency-free PowerShell 7+ status line for Claude Code
 ## Display
 
 ```text
-Pro Opus 5.5 high ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M) | session i 346 o 119.8K cache w 443.3K cache r 20.1M | API 4m session 7h 20m | cost $2.03
+Opus 5.5 high ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M) | session i 346 o 119.8K cache w 443.3K cache r 20.1M | API 4m session 7h 20m | cost $2.03
 D:\work\my-project | Refactor status output | +12 -3
 owner/repo | ● synced | main
 5h ▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 11m ahead ↻ 4h 1m 15:10 | 7d ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉◆▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ ~1d 17h ahead ↻ 3d 0h 2026-12-20 11:09
@@ -51,6 +51,7 @@ Other settings at the top of `statusline.ps1`:
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `$ShowSectionLabels` | `$false` | `$true` adds `Tokens:`, `Time:` and `Usage:` labels |
+| `$ShowPlanName` | `$false` | `$true` puts the subscription plan (`Pro`, `Max`) before the model name |
 | `$DurationFallbackMode` | `'show-available'` | `'require-both'` hides the time segment unless both API and session durations exist |
 | `$DebugLog` | `$false` | `$true` appends the raw stdin JSON to `statusline.stdin.log` next to the script |
 | `$GitFetchRefreshSeconds` | `300` | Starts a hidden `git fetch` in the background at most this often, so ahead/behind stays current. `0` disables it. |
@@ -76,7 +77,7 @@ When no width is available (for example when you run the script by hand with pip
 
 | Segment | Displays |
 | --- | --- |
-| `model` | Subscription plan in light grey (`Pro`, `Max`) followed by the model display name in cyan, falling back to the model ID |
+| `model` | Subscription plan in light grey (`Pro`, `Max`; only with `$ShowPlanName`) followed by the model display name in cyan, falling back to the model ID |
 | `mode` | Reasoning effort, fast mode, non-default output style, agent name, and Vim mode when available |
 | `context_bar` | Context usage bar, percentage and window size; see [Context bar](#context-bar) |
 | `tokens` | Session token totals: `session i … o … cache w … cache r …`; see [Session tokens](#session-tokens) |
