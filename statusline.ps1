@@ -22,6 +22,9 @@ $Line5Layout = @()
 # $true prefixes groups with "Tokens:", "Time:" and "Usage:".
 $ShowSectionLabels = $false
 
+# $true prefixes the model with the subscription plan ("Pro", "Max").
+$ShowPlanName = $false
+
 # Duration segment: 'show-available' shows whichever of API/session exists;
 # 'require-both' hides the Time segment unless both values exist.
 $DurationFallbackMode = 'show-available'
@@ -1162,7 +1165,7 @@ function Resolve-Segment([string]$Name, $Payload, $GitSnapshot, [string]$Workspa
             $model = Get-SafeText (Get-Field $Payload 'model.display_name')
             if (-not $model) { $model = Get-SafeText (Get-Field $Payload 'model.id') }
             if ($model) {
-                $plan = Get-PlanName $Payload
+                $plan = if ($script:ShowPlanName) { Get-PlanName $Payload } else { $null }
                 $prefix = ''
                 if ($plan) { $prefix = "$($script:Grey)$plan$($script:Reset) " }
                 return "$prefix$($script:Cyan)$model$($script:Reset)"
