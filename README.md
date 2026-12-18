@@ -1,8 +1,10 @@
 # Claude Code Status Line
 
-Version **1.3.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows. It renders Claude Code's status JSON as up to five ANSI-colored lines with plan and model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
+Version **1.4.0** is a dependency-free PowerShell 7+ status line for Claude Code on Windows, installable as a Claude Code plugin. It renders Claude Code's status JSON as up to five ANSI-colored lines with model, context usage, session token totals, time and cost, workspace, Git state, and rate limits with a pace calendar.
 
 ## Display
+
+![The status line in Windows Terminal: model, context bar, session tokens, time and cost; workspace and session; Git state; 5h and 7d pace calendars](assets/statusline.png)
 
 ```text
 Opus 5.5 high ▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉▉ 62% of 400K (1M) | session i 346 o 119.8K cache w 443.3K cache r 20.1M | API 4m session 7h 20m | cost $2.03
@@ -17,6 +19,26 @@ Segments disappear when their source data is not present. Rate-limit values appe
 
 Requirements: Windows, PowerShell 7+, Claude Code, and a terminal that supports ANSI colors and Unicode.
 
+### As a plugin (recommended)
+
+In Claude Code, run:
+
+```text
+/plugin install status-line --marketplace avatorl/forclaude-cli-status-line
+/status-line:install
+```
+
+(On Claude Code versions before 2.1.275: `/plugin marketplace add avatorl/forclaude-cli-status-line`, then `/plugin install status-line@forclaude-cli-status-line`.)
+
+The install command runs `install.ps1`, which:
+
+- copies `statusline.ps1` and `statusline.cmd` to `%LOCALAPPDATA%\claude-status-line\bin`. Claude Code keeps plugin files in a folder named after the plugin version, so the status line runs from this fixed copy instead;
+- points `statusLine` in `~/.claude/settings.json` at that copy, keeping your other settings and any `padding`, after saving a backup next to it (`settings.json.bak-<date>-<time>`).
+
+Plugin updates reach the status line on their own: a `SessionStart` hook refreshes the copy at the start of each session. To uninstall, remove `statusLine` from your settings, uninstall the plugin, and delete `%LOCALAPPDATA%\claude-status-line`.
+
+### Manually
+
 1. Keep `statusline.ps1` and `statusline.cmd` together in a stable directory.
 2. Add the command to `~/.claude/settings.json` (or the applicable project settings):
 
@@ -24,7 +46,7 @@ Requirements: Windows, PowerShell 7+, Claude Code, and a terminal that supports 
    {
      "statusLine": {
        "type": "command",
-       "command": "pwsh -NoProfile -File \"C:\\path\\to\\claude-status-line\\statusline.ps1\"",
+       "command": "pwsh -NoProfile -File \"C:\\path\\to\\forclaude-cli-status-line\\statusline.ps1\"",
        "padding": 2
      }
    }
@@ -37,7 +59,18 @@ The script reads Claude Code's JSON payload from stdin and writes the status lin
 
 ## Customize
 
-Edit the layout arrays at the top of `statusline.ps1`. Remove, reorder, or move segment names between lines:
+Put your settings in `~/.claude/claude-status-line.json`. Keys are the setting names below without `$`; anything left out keeps its default. Unknown keys and values of the wrong type are ignored, and a file that does not parse is ignored as a whole. Changes show on the next refresh, and the file survives plugin updates:
+
+```json
+{
+  "ShowPlanName": true,
+  "Line4Layout": ["rate_limits", "version"]
+}
+```
+
+With a manual install you can instead edit the settings at the top of `statusline.ps1`; the JSON file still takes precedence.
+
+The layout arrays put segments on lines. Remove, reorder, or move segment names between lines:
 
 ```powershell
 $Line1Layout = @('model', 'mode', 'context_bar', 'tokens', 'duration', 'cost')
@@ -46,7 +79,7 @@ $Line3Layout = @('repo_name', 'git_sync', 'git_detail')
 $Line4Layout = @('rate_limits')   # add 'version' to show the Claude Code version
 ```
 
-Other settings at the top of `statusline.ps1`:
+Other settings:
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
@@ -140,11 +173,12 @@ Claude Code sends a JSON status payload to standard input. This version reads `m
 Files the script reads besides the payload:
 
 - Session and subagent transcripts, for token totals and the overhead estimate.
-- `~/.claude/.credentials.json`, only its `subscriptionType` field, for the plan name. It is read once per session (the first refresh); later refreshes use the saved plan name.
+- `~/.claude/claude-status-line.json`, your settings, when it exists.
+- `~/.claude/.credentials.json`, only its `subscriptionType` field, for the plan name, and only with `ShowPlanName` on. It is read once per session (the first refresh); later refreshes use the saved plan name.
 - Claude Code settings files (managed, project-local, project, user), only `autoCompactWindow`, `modelSettings.<model id>.autoCompactWindow` and `statusLine.padding`.
 - The `COLUMNS` environment variable, for the terminal width.
 
-Files it writes, all under `%LOCALAPPDATA%\claude-status-line`: token totals per transcript (`session-tokens`), the plan name per session (`plan`, removed 30 days after it was saved) and git fetch markers (`git-fetch`). With `$DebugLog = $true` it also writes `statusline.stdin.log` next to the script.
+Files it writes, all under `%LOCALAPPDATA%\claude-status-line`: token totals per transcript (`session-tokens`), the plan name per session (`plan`, removed 30 days after it was saved) and git fetch markers (`git-fetch`); a plugin install adds the script copy (`bin`). With `DebugLog` on it also writes `statusline.stdin.log` next to the script.
 
 Git segments use local `git status --porcelain=v2 --branch` data. When the branch has an upstream, a hidden `git fetch` runs in the background at most every `$GitFetchRefreshSeconds` so ahead/behind stays current; the status line never waits for it. The script does not change repository files or query Claude or GitHub services.
 

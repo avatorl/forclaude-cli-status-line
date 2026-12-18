@@ -149,6 +149,22 @@ try {
 
     # Invalid JSON must not fail.
     [void](Invoke-StatusLine 'not-json')
+
+    # Overrides from ~/.claude/claude-status-line.json: a layout and a boolean are
+    # applied, an unknown key and a wrongly typed value are ignored.
+    $configDirectory = Join-Path $sandbox '.claude'
+    New-Item -ItemType Directory -Path $configDirectory -Force | Out-Null
+    $configFile = Join-Path $configDirectory 'claude-status-line.json'
+    '{"Line1Layout":["model","version"],"ShowSectionLabels":true,"SegmentMinLength":"oops","Unknown":1}' |
+        Set-Content -LiteralPath $configFile -Encoding utf8
+    $configured = Invoke-StatusLine $payload
+    $configuredLines = $configured -split "`n"
+    if ($configuredLines[0] -ne 'Opus | v2.1.351') { throw "Line1Layout override not applied: $($configuredLines[0])" }
+    Assert-Contains $configured @('Usage: 5h')
+    # A broken config file leaves the defaults.
+    '{ not json' | Set-Content -LiteralPath $configFile -Encoding utf8
+    if (((Invoke-StatusLine $payload) -split "`n")[0] -notmatch '^Opus high fast ') { throw 'Broken config should leave the default layout' }
+    Remove-Item -LiteralPath $configFile -Force
 } finally {
     foreach ($key in $savedEnv.Keys) { [Environment]::SetEnvironmentVariable($key, $savedEnv[$key]) }
     Remove-Item -LiteralPath $sandbox -Recurse -Force -ErrorAction SilentlyContinue

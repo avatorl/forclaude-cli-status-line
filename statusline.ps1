@@ -1,5 +1,5 @@
 # Claude Code Status Line for Windows / PowerShell 7+
-# Version: 1.3.0
+# Version: 1.4.0
 #
 # Claude Code pipes a JSON status payload to stdin on every refresh; this script
 # renders it as up to five ANSI-colored lines. Each line is a list of segment names
@@ -57,6 +57,35 @@ $SevenDayHighUsageOnPacePoints = 1
 # auto-compact window ("Autocompact buffer" in /context). Marked dark red at the
 # end of the context bar; 0 hides the marker.
 $AutoCompactBufferTokens = 33000
+
+# Optional overrides from ~/.claude/claude-status-line.json, so settings survive
+# updates (a plugin install replaces this file on every update). Keys are the
+# variable names above without "$", e.g. { "ShowPlanName": true,
+# "Line4Layout": ["rate_limits", "version"] }. Unknown keys and values of the
+# wrong type are ignored; a missing or broken file leaves the defaults.
+$ConfigPath = Join-Path $HOME '.claude\claude-status-line.json'
+if (Test-Path -LiteralPath $ConfigPath -PathType Leaf) {
+    try {
+        $config = Get-Content -Raw -LiteralPath $ConfigPath | ConvertFrom-Json -AsHashtable
+        if ($config -is [System.Collections.IDictionary]) {
+            foreach ($key in @($config.Keys)) {
+                if ($key -notmatch '^(Line[1-5]Layout|ShowSectionLabels|ShowPlanName|DurationFallbackMode|DebugLog|GitFetchRefreshSeconds|GitFetchLockTimeoutSeconds|SegmentFallbackMaxLength|SegmentMinLength|SevenDayOnPacePoints|SevenDayHighUsagePercent|SevenDayHighUsageOnPacePoints|AutoCompactBufferTokens)$') { continue }
+                $value = $config[$key]
+                $current = Get-Variable -Name $key -ValueOnly
+                if ($current -is [array]) {
+                    if ($null -eq $value) { $value = @() }
+                    if ($value -is [string] -or $value -is [array]) { Set-Variable -Name $key -Value @(@($value) | ForEach-Object { [string]$_ }) }
+                } elseif ($current -is [bool]) {
+                    if ($value -is [bool]) { Set-Variable -Name $key -Value $value }
+                } elseif ($current -is [string]) {
+                    if ($value -is [string]) { Set-Variable -Name $key -Value $value }
+                } elseif ($value -is [int] -or $value -is [long] -or $value -is [double]) {
+                    Set-Variable -Name $key -Value $value
+                }
+            }
+        }
+    } catch {}
+}
 
 # ---------------------------------------------------------------------------
 # Constants: glyphs, encoding, colors

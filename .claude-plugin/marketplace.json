@@ -1,0 +1,12 @@
+{
+  "name": "forclaude-cli-status-line",
+  "owner": { "name": "avatorl" },
+  "description": "A PowerShell status line for Claude Code on Windows.",
+  "plugins": [
+    {
+      "name": "status-line",
+      "source": "./",
+      "description": "Multi-line PowerShell status line for Claude Code on Windows: context bar, session tokens, time and cost, Git state, and rate limits with a pace calendar."
+    }
+  ]
+}
